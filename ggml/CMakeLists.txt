@@ -248,6 +248,8 @@ set   (GGML_METAL_TARGET_OS "macos" CACHE STRING
 option(GGML_OPENMP                          "ggml: use OpenMP"                                ON)
 option(GGML_OPENMP_FETCH                    "ggml: fetch LLVM OpenMP"                         OFF)
 option(GGML_RPC                             "ggml: use RPC"                                   OFF)
+option(GGML_XDNA                            "ggml: use the XDNA NPU"                          OFF)
+set(GGML_XDNA_RUNTIME "auto" CACHE STRING "ggml: XDNA runtime (auto, xrt, xai or host)")
 option(GGML_SYCL                            "ggml: use SYCL"                                  OFF)
 option(GGML_SYCL_F16                        "ggml: use 16 bit floats for sycl calculations"   OFF)
 option(GGML_SYCL_GRAPH                      "ggml: enable graphs in the SYCL backend"         ON)

@@ -12,6 +12,10 @@
 #include "speculative.h"
 #include "preset.h"
 
+#ifdef GGML_USE_XDNA
+#include "ggml-xdna.h"
+#endif
+
 // fix problem with std::min and std::max
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -2690,6 +2694,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             GGML_UNUSED(params);
         }
     ).set_env("LLAMA_ARG_RPC"));
+    add_opt(common_arg(
+        {"--xdna-threads"}, "N",
+        string_format("number of CPU lanes the XDNA orchestration layer may take, its dispatcher lane inside the count "
+                      "(1 = dispatcher only, 0 = disable the XDNA backend entirely, default: %d)",
+                      0),
+        [](common_params & params, int value) {
+#ifdef GGML_USE_XDNA
+            // set before the registry is queried, so a 0 budget never opens an
+            // hw_context at all
+            ggml_backend_xdna_set_threads(value);
+#else
+            ggml_backend_load_all();
+            ggml_backend_reg_t xdna_reg = ggml_backend_reg_by_name("XDNA");
+            if (!xdna_reg) {
+                throw std::invalid_argument("XDNA backend is not available in this build");
+            }
+            typedef void (*ggml_backend_xdna_set_threads_t)(int n);
+            ggml_backend_xdna_set_threads_t ggml_backend_xdna_set_threads_fn =
+                (ggml_backend_xdna_set_threads_t) ggml_backend_reg_get_proc_address(xdna_reg, "ggml_backend_xdna_set_threads");
+            if (!ggml_backend_xdna_set_threads_fn) {
+                throw std::invalid_argument("failed to find XDNA set threads function");
+            }
+            ggml_backend_xdna_set_threads_fn(value);
+#endif
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_XDNA_THREADS"));
     add_opt(common_arg(
         {"-lm", "--load-mode"}, "MODE",
         "model loading mode (default: auto)\n"

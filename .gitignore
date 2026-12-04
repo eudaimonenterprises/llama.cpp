@@ -153,3 +153,8 @@ a.out.*
 
 AGENTS.local.md
 .pi/SYSTEM.md
+
+
+# XDNA NPU artifacts & build tools
+!ggml/src/ggml-xdna/artifacts/*.bin
+!ggml/src/ggml-xdna/kernel-source/tools/*.bat

@@ -308,6 +308,13 @@ endif()
 
 llama_build(test-backend-ops.cpp LINK ggml)
 
+# live NPU geometry check: needs an AI-attached machine, so it is built but not
+# registered as a CI test
+if (GGML_XDNA)
+    llama_build(test-xdna-live.cpp LINK ggml)
+endif()
+
+
 llama_build_and_test(test-tiled-mulmat.cpp LINK ggml)
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model")
 llama_build_and_test(test-autorelease.cpp       LABEL "model")
