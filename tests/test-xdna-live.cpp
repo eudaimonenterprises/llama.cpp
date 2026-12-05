@@ -6,8 +6,9 @@
 // and nothing else, which is what makes the hardware path observable:
 //
 //   slot   64 x 32 x 64          M x N x K, the artifact's only kernel
-//   src0   q8_0 [K=64, N=32]    on the XDNA buffer: the weights being ours is
-//                                what lets the plan take the exact path
+//   src0   q8_0 [K=64, N=32]    on a host buffer: the NPU reads the bytes llama
+//                                keeps there, and the repacked sidecar it stages
+//                                from is built on first use and reused after
 //   src1   f32  [K=64, T=128]   128 tokens: the policy floor, and two chunks
 //                                of the slot's M, so one counted auto-restart
 //                                launch covers the node
@@ -26,6 +27,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -149,11 +151,44 @@ static int xdna_test_offline() {
     return 0;
 }
 
+// one pass of the oracle against what the ring wrote back
+static void xdna_check_pass(const float * got, const std::vector<float> & ref, size_t n,
+                            size_t & missing, size_t & off, double & worst) {
+    for (size_t i = 0; i < n; ++i) {
+        if (std::isnan(got[i])) {
+            ++missing;
+            continue;
+        }
+        const double tol = std::fabs((double) ref[i]) * 1e-3 + 1e-2;
+        const double err = std::fabs((double) got[i] - (double) ref[i]);
+        if (err > worst) {
+            worst = err;
+        }
+        if (err > tol) {
+            ++off;
+        }
+    }
+}
+
 int main(int argc, char ** argv) {
     if (argc > 1 && std::strcmp(argv[1], "--offline") == 0) {
         return xdna_test_offline();
     }
-    ggml_backend_xdna_device_t dev = ggml_backend_xdna_init(argc > 1 ? argv[1] : nullptr, 0);
+
+    // the lane budget defaults to zero, which leaves the backend off: the live
+    // run asks for lanes explicitly, the way --xdna-threads N does in the server
+    int         threads  = 8;
+    const char * artifact = NULL;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
+            threads = std::atoi(argv[++i]);
+        } else if (argv[i][0] != '-') {
+            artifact = argv[i];
+        }
+    }
+    ggml_backend_xdna_set_threads(threads);
+
+    ggml_backend_xdna_device_t dev = ggml_backend_xdna_init(artifact, 0);
     if (!dev) {
         std::printf("SKIP: no XDNA device (no NPU, no runtime, or no artifact)\n");
         return 0;
@@ -311,26 +346,20 @@ int main(int argc, char ** argv) {
         size_t   missing = 0;
         size_t   off     = 0;
         double   worst   = 0.0;
-        for (int t = 0; t < T; ++t) {
-            for (int n = 0; n < N; ++n) {
-                const size_t i = (size_t) n + (size_t) t * N;
-                if (std::isnan(got[i])) {
-                    ++missing;
-                    continue;
-                }
-                const double tol = std::fabs((double) ref[i]) * 1e-3 + 1e-2;
-                const double err = std::fabs((double) got[i] - (double) ref[i]);
-                if (err > worst) {
-                    worst = err;
-                }
-                if (err > tol) {
-                    ++off;
-                }
-            }
-        }
-
-        std::printf("elements: %d, unwritten: %zu, outside tolerance: %zu, worst abs err: %.6f\n",
+        xdna_check_pass(got, ref, (size_t) N * T, missing, off, worst);
+        std::printf("pass 1 (the sidecar is built here): elements: %d, unwritten: %zu, outside tolerance: %zu, worst abs err: %.6f\n",
                     N * T, missing, off, worst);
+
+        // the second pass is the cached fast path: staging copies the block the
+        // first pass left in the sidecar rather than re-encoding the tensor, so
+        // the same oracle has to hold again
+        const enum ggml_status st2 = ggml_backend_graph_compute(backend, gf);
+        size_t   missing2 = 0;
+        size_t   off2     = 0;
+        double   worst2   = 0.0;
+        xdna_check_pass(got, ref, (size_t) N * T, missing2, off2, worst2);
+        std::printf("pass 2 (the sidecar is copied): elements: %d, unwritten: %zu, outside tolerance: %zu, worst abs err: %.6f\n",
+                    N * T, missing2, off2, worst2);
         ggml_backend_xdna_perf_report();
 
         ggml_backend_free(backend);
@@ -339,8 +368,9 @@ int main(int argc, char ** argv) {
         ggml_free(ctx_h);
         ggml_free(ctx_w);
 
-        if (st != GGML_STATUS_SUCCESS || missing != 0 || off != 0) {
-            std::printf("FAIL: the NPU run did not produce the node\n");
+        if (st != GGML_STATUS_SUCCESS || st2 != GGML_STATUS_SUCCESS || missing != 0 || off != 0
+            || missing2 != 0 || off2 != 0) {
+            std::printf("FAIL: an NPU pass did not produce the node\n");
             return 1;
         }
         std::printf("OK: the 64 x 32 x 64 slot ran the node on the NPU\n");

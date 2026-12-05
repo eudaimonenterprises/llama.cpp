@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -102,6 +103,21 @@ struct ggml_backend_xdna_rt_geom {
     void * run[XDNA_RING_SLOTS];
 };
 
+// the repacked weight sidecar the universal path stages from: per (k tile,
+// output tile) block the tile-packed int8 codes and the per-(8-output x K) band
+// scales. the entry hangs off the device rather than off a buffer, because the
+// weights are the host's: llama.cpp keeps the layers it does not offload in CPU
+// memory and staging must read that memory without moving or re-laying it out
+struct ggml_backend_xdna_uni_w {
+    const ggml_tensor * tensor;
+    int ntiles;                       // output tiles of the slot's N
+    int ktiles;                       // k tiles of the slot's K
+    int blk;                          // codes bytes per block
+    int nb;                           // scale slots per block
+    std::vector<int8_t> codes;        // ktiles*ntiles blocks, k tile outer
+    std::vector<float>  scales;       // ktiles*ntiles*nb band scales
+};
+
 struct ggml_backend_xdna_device_context {
     std::string name;
     std::string description;
@@ -118,6 +134,8 @@ struct ggml_backend_xdna_device_context {
     uint64_t submits;
     uint64_t rows;
     uint64_t padded_rows;
+    std::deque<ggml_backend_xdna_uni_w> uni;          // repacked weight sidecars
+    std::mutex uni_mtx;                               // a lane can reach staging while another builds
 };
 
 // tile-packed copy of a weight tensor, kept next to the raw bytes the buffer holds
@@ -128,27 +146,11 @@ struct ggml_backend_xdna_packed {
                                   // feed is read only and keeps one (bo[1] NULL)
 };
 
-// load-time cache of the universal packet's weight side: per (k tile, output
-// tile) block the tile-packed int8 codes and the per-(8-output x K) band scales,
-// built once in set_tensor so a launch only copies bytes. every tensor carries
-// its own entry, which is what lets a MoE layer that routes to a different
-// expert per token stage from cache without re-encoding
-struct ggml_backend_xdna_uni_w {
-    const ggml_tensor * tensor;
-    int ntiles;                       // output tiles of the slot's N
-    int ktiles;                       // k tiles of the slot's K
-    int blk;                          // codes bytes per block
-    int nb;                           // scale slots per block
-    std::vector<int8_t> codes;        // ktiles*ntiles blocks, k tile outer
-    std::vector<float>  scales;       // ktiles*ntiles*nb band scales
-};
-
 struct ggml_backend_xdna_buffer_context {
     void * rt;
     void * bo;
     void * base;                                      // host view of bo
     std::vector<ggml_backend_xdna_packed> packed;
-    std::vector<ggml_backend_xdna_uni_w> uni;         // the universal weight caches
     ggml_backend_xdna_device_context * dev;           // the kernel slots that read packed
 };
 
@@ -179,6 +181,8 @@ static inline int64_t xdna_chunk_rows(const struct xdna_plan & plan, int64_t n_t
 
 static bool ggml_backend_buffer_is_xdna(ggml_backend_buffer_t buffer);
 static bool xdna_make_plan(ggml_backend_xdna_device_context * dev, const ggml_tensor * node, struct xdna_plan * plan);
+static void xdna_build_uni_w(ggml_backend_xdna_uni_w & e, const ggml_tensor * tensor,
+                             const void * data, const struct ggml_xdna_geom & g);
 
 // ---------------------------------------------------------------------------
 // runtime facade: two engines, both resolved by name out of the shared library
@@ -2449,16 +2453,25 @@ static int xdna_run_universal(ggml_backend_xdna_device_context * dev, ggml_tenso
     const ggml_tensor * src0 = node->src[0];
     const ggml_tensor * src1 = node->src[1];
 
-    // the weight tensor's load-time cache, if its buffer built one: staging
-    // copies from it instead of re-encoding the tensor per token
+    // the weight tensor's repacked sidecar. the weights live in the CPU buffer
+    // llama.cpp gave their layer, so the entry is looked up on the device and
+    // built on first use: the first token pays the encode, every later token
+    // copies the cached block. a tensor that cannot be cached (an ultra-low-bit
+    // container, extents that do not factor the slot) stays NULL and staging
+    // requantizes it live
     ggml_backend_xdna_uni_w * uni = NULL;
-    if (node->src[0]->buffer && ggml_backend_buffer_is_xdna(node->src[0]->buffer)) {
-        ggml_backend_xdna_buffer_context * wctx = (ggml_backend_xdna_buffer_context *) node->src[0]->buffer->context;
-        for (ggml_backend_xdna_uni_w & c : wctx->uni) {
+    {
+        std::lock_guard<std::mutex> lock(dev->uni_mtx);
+        for (ggml_backend_xdna_uni_w & c : dev->uni) {
             if (c.tensor == src0) {
                 uni = &c;
                 break;
             }
+        }
+        if (!uni && xdna_uni_type_ok(src0->type) && src0->ne[0] % g.K == 0 && src0->ne[1] % g.N == 0) {
+            dev->uni.push_back({ src0 });
+            xdna_build_uni_w(dev->uni.back(), src0, src0->data, g);
+            uni = &dev->uni.back();
         }
     }
 
@@ -2871,25 +2884,6 @@ static void xdna_store(ggml_backend_xdna_buffer_context * ctx, const ggml_tensor
 
     if (!ctx->bo || !ggml_is_quantized(tensor->type) || tensor->view_src || offset != 0 || size != ggml_nbytes(tensor)) {
         return;
-    }
-
-    // the universal weight cache: a device with a universal slot encodes each
-    // eligible weight once here, so a launch copies these bytes instead of
-    // walking the tensor again per token
-    const struct ggml_xdna_geom * ug = xdna_uni_geom(ctx->dev);
-    if (ug && xdna_uni_type_ok(tensor->type) && tensor->ne[0] % ug->K == 0 && tensor->ne[1] % ug->N == 0) {
-        ggml_backend_xdna_uni_w * u = NULL;
-        for (ggml_backend_xdna_uni_w & c : ctx->uni) {
-            if (c.tensor == tensor) {
-                u = &c;
-                break;
-            }
-        }
-        if (!u) {
-            ctx->uni.push_back({ tensor });
-            u = &ctx->uni.back();
-        }
-        xdna_build_uni_w(*u, tensor, data, *ug);
     }
 
     ggml_backend_xdna_packed * e = NULL;
@@ -3506,7 +3500,7 @@ static ggml_backend_buffer_t ggml_backend_xdna_buffer_type_alloc_buffer(ggml_bac
     if (!bo) {
         return NULL;
     }
-    ggml_backend_xdna_buffer_context * ctx = new ggml_backend_xdna_buffer_context{ dev->rt, bo, xdna_map(bo), {}, {}, dev };
+    ggml_backend_xdna_buffer_context * ctx = new ggml_backend_xdna_buffer_context{ dev->rt, bo, xdna_map(bo), {}, dev };
 
     return ggml_backend_buffer_init(buft, ggml_backend_xdna_buffer_interface, ctx, size);
 }
@@ -3772,8 +3766,10 @@ static void ggml_backend_xdna_device_get_memory(ggml_backend_dev_t dev, size_t *
 
 static enum ggml_backend_dev_type ggml_backend_xdna_device_get_type(ggml_backend_dev_t dev) {
     GGML_UNUSED(dev);
-    // there is no NPU device class in the sched, it is scheduled like a GPU
-    return GGML_BACKEND_DEVICE_TYPE_GPU;
+    // an ACCEL device, like BLAS: the NPU partitions work inside the host's own
+    // memory, it does not host a share of the model. claiming GPU type would put
+    // it in the layer splitter, whose share it cannot serve
+    return GGML_BACKEND_DEVICE_TYPE_ACCEL;
 }
 
 static void ggml_backend_xdna_device_get_props(ggml_backend_dev_t dev, struct ggml_backend_dev_props * props) {
@@ -3804,8 +3800,12 @@ static ggml_backend_t ggml_backend_xdna_device_init(ggml_backend_dev_t dev, cons
     };
 }
 
+// the device owns no buffer of its own: it reads and writes the host's memory,
+// the same bytes the CPU track reads. handing out a private buffer type would
+// make the model loader re-lay the tensors that land in it
 static ggml_backend_buffer_type_t ggml_backend_xdna_device_get_buffer_type(ggml_backend_dev_t dev) {
-    return ((ggml_backend_xdna_device_context *) dev->context)->buft;
+    GGML_UNUSED(dev);
+    return ggml_backend_cpu_buffer_type();
 }
 
 static bool ggml_backend_xdna_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
@@ -3813,10 +3813,11 @@ static bool ggml_backend_xdna_device_supports_op(ggml_backend_dev_t dev, const g
     return xdna_make_plan((ggml_backend_xdna_device_context *) dev->context, op, &plan);
 }
 
-// only our own buffer type: claiming a host or CUDA buffer type would make the sched
-// copy the weights here on every split
+// the device reads host memory in place: any host buffer is in reach, so the
+// sched never copies a tensor to serve a node here
 static bool ggml_backend_xdna_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
-    return buft == ((ggml_backend_xdna_device_context *) dev->context)->buft;
+    GGML_UNUSED(dev);
+    return ggml_backend_buft_is_host(buft);
 }
 
 static bool ggml_backend_xdna_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
@@ -4046,10 +4047,10 @@ static ggml_backend_dev_t xdna_add_device(const char * artifact) {
         /* .context = */ ctx,
     };
 
-    ggml_backend_xdna_buffer_type_context * btctx = new ggml_backend_xdna_buffer_type_context{ "XDNA[" + std::string(artifact) + "]" };
-    ggml_backend_buffer_type_t buft = new ggml_backend_buffer_type{ ggml_backend_xdna_buffer_type_interface, dev, btctx };
-    ctx->buft = buft;
-
+    // the device keeps no buffer type: it shares the host's memory, so the model
+    // loader keeps the layers it offloads nowhere in the CPU buffer llama.cpp
+    // picked and the NPU reads those same bytes. the rings above are staging,
+    // not a place for tensors
     xdna_devs.push_back(dev);
     return dev;
 }
@@ -4204,9 +4205,10 @@ void ggml_backend_xdna_set_geom_mode(bool exact_only, float max_pad_waste, int m
 void ggml_backend_xdna_set_threads(int n) {
     xdna_policy.zen_lanes = n >= 0 ? n : 1;
     if (xdna_policy.zen_lanes == 0) {
-        // the flag is normally parsed before the registry is queried, so nothing
-        // was opened; a device that beat the flag by construction is torn down
-        // here rather than left running on lanes the host did not ask for
+        // the budget is read before the registry is ever queried, so normally no
+        // device exists yet and this loop is empty; free any that beat the flag
+        // by construction. the registry registers this backend itself (it calls
+        // ggml_backend_xdna_reg()), so there is nothing to take out of it here
         for (ggml_backend_dev_t dev : xdna_devs) {
             xdna_free_device(dev);
         }
