@@ -24,6 +24,10 @@
 #include <type_traits>
 #include <vector>
 
+#ifdef __AVX512F__
+#include <immintrin.h>
+#endif
+
 // The extents of every kernel in an artifact are compile-time template arguments
 // (super_gml<4096, 0> style), so the geometry set is fixed by the build that made
 // the xclbin / xmlc and cannot be widened at submit time.
@@ -83,6 +87,13 @@
 
 using xdna_operand_t = std::conditional<XDNA_W_BYTES == 2, int16_t, int8_t>::type;
 
+// the microsecond breakdown is opt-in: reading the environment once at load
+// keeps the hot path free of getenv
+static const bool xdna_perf_on = [] {
+    const char * v = std::getenv("GGML_XDNA_PERF");
+    return v && v[0] == '1';
+}();
+
 static ggml_guid_t ggml_backend_xdna_guid() {
     static ggml_guid guid = { 0x6a, 0x11, 0x9d, 0x53, 0x40, 0x7c, 0x0e, 0x29, 0xb5, 0x48, 0x61, 0x8f, 0xc3, 0x27, 0x9a, 0xe4 };
     return &guid;
@@ -138,6 +149,9 @@ struct ggml_backend_xdna_device_context {
     uint64_t submits;
     uint64_t rows;
     uint64_t padded_rows;
+    uint64_t perf_stage_us;                           // activation staging + packet assembly
+    uint64_t perf_submit_us;                          // bind, enqueue and the stamp-rule wait
+    uint64_t perf_drain_us;                           // output unpack and accumulate walk
     std::deque<ggml_backend_xdna_uni_w> uni;          // repacked weight sidecars
     std::mutex uni_mtx;                               // a lane can reach staging while another builds
 };
@@ -1857,6 +1871,16 @@ void xdna_bo_observed(void * bo, size_t bytes) {
     }
 }
 
+#ifdef GGML_XDNA_HAVE_SDK_XRT
+// the transport alone, for staging that wrote the mapped page in place
+static void xdna_xrt_h2d_sync(const xdna_bo_rt * bo, size_t off, size_t size) {
+    if (!bo->handle) {
+        return;
+    }
+    xdna_guarded("bo h2d", [&]() { f_xrt.bo_sync(bo->handle, 0, (unsigned long long) size, (unsigned long long) off); });
+}
+#endif
+
 void xdna_h2d(const void * bo, const void * src, size_t off, size_t size) {
     const xdna_bo_rt * e = (const xdna_bo_rt *) bo;
 
@@ -1865,7 +1889,11 @@ void xdna_h2d(const void * bo, const void * src, size_t off, size_t size) {
     }
     if (e->engine == 1) {
 #ifdef GGML_XDNA_HAVE_SDK_XRT
-        xdna_xrt_h2d(e, src, off, size);
+        if (e->host && src == (const char *) e->host + off) {
+            xdna_xrt_h2d_sync(e, off, size);
+        } else {
+            xdna_xrt_h2d(e, src, off, size);
+        }
 #endif
     } else if (e->engine == 2) {
 #ifdef GGML_XDNA_HAVE_SDK_XAI
@@ -2212,6 +2240,81 @@ static int8_t xdna_quant8(float v) {
     return (int8_t) (q < -127.0f ? -127.0f : (q > 127.0f ? 127.0f : q));
 }
 
+// the staging row walks: a band's max-abs scan, the clamped scaled float -> int8
+// conversion, and one tile's 8-float add into the accumulator. ggml rows are
+// contiguous f32 (nb[0] is always 4 bytes), so the vectors cover the values and
+// only the row addressing stays stride-generic
+#ifdef __AVX512F__
+static float xdna_maxabs_row(const float * row, int n) {
+    const __m512 sign = _mm512_set1_ps(-0.0f);
+    __m512 acc = _mm512_setzero_ps();
+    int k = 0;
+    for (; k + 16 <= n; k += 16) {
+        const __m512 v = _mm512_loadu_ps(row + k);
+        acc = _mm512_max_ps(acc, _mm512_andnot_ps(sign, v));
+    }
+    float mx = _mm512_reduce_max_ps(acc);
+    for (; k < n; ++k) {
+        const float a = row[k] < 0.0f ? -row[k] : row[k];
+        if (a > mx) {
+            mx = a;
+        }
+    }
+    return mx;
+}
+
+static void xdna_quant_row(int8_t * out, const float * row, int n, float s) {
+    const __m512 vs = _mm512_set1_ps(s);
+    const __m512 lo = _mm512_set1_ps(-127.0f);
+    const __m512 hi = _mm512_set1_ps(127.0f);
+    int k = 0;
+    for (; k + 16 <= n; k += 16) {
+        __m512 v = _mm512_mul_ps(_mm512_loadu_ps(row + k), vs);
+        v = _mm512_min_ps(_mm512_max_ps(v, lo), hi);
+        const __m512i vi = _mm512_cvttps_epi32(v);
+        int32_t tmp[16];
+        _mm512_storeu_si512((void *) tmp, vi);
+        for (int j = 0; j < 16; ++j) {
+            out[k + j] = (int8_t) tmp[j];
+        }
+    }
+    for (; k < n; ++k) {
+        const float q = row[k] * s;
+        out[k] = (int8_t) (q < -127.0f ? -127.0f : (q > 127.0f ? 127.0f : q));
+    }
+}
+
+static inline void xdna_tile_add(float * dst, const float * src) {
+    const __m256 a = _mm256_loadu_ps(dst);
+    const __m256 b = _mm256_loadu_ps(src);
+    _mm256_storeu_ps(dst, _mm256_add_ps(a, b));
+}
+#else
+static float xdna_maxabs_row(const float * row, int n) {
+    float mx = 0.0f;
+    for (int k = 0; k < n; ++k) {
+        const float a = row[k] < 0.0f ? -row[k] : row[k];
+        if (a > mx) {
+            mx = a;
+        }
+    }
+    return mx;
+}
+
+static void xdna_quant_row(int8_t * out, const float * row, int n, float s) {
+    for (int k = 0; k < n; ++k) {
+        const float q = row[k] * s;
+        out[k] = (int8_t) (q < -127.0f ? -127.0f : (q > 127.0f ? 127.0f : q));
+    }
+}
+
+static inline void xdna_tile_add(float * dst, const float * src) {
+    for (int t = 0; t < XDNA_MMUL_T; ++t) {
+        dst[t] += src[t];
+    }
+}
+#endif
+
 void xdna_pack_weight(int8_t * feed, const int8_t * w, int M, int N, int K) {
     const int kt = K / XDNA_MMUL_S;
     const int nt = N / XDNA_MMUL_T;
@@ -2263,60 +2366,25 @@ void xdna_unpack_out(float * y, const int32_t * out, int M, int N, int K) {
     }
 }
 
-// the universal artifact leaves f32 the core already scaled, so the read is the
-// same tile order without the int8 QSCALE the gemm path applies
-static void xdna_unpack_f32(float * y, const float * out, int M, int N) {
-    const int nt = N / XDNA_MMUL_T;
-    const int mt = M / XDNA_MMUL_R;
-
-    for (int mi = 0; mi < mt; ++mi) {
-        for (int ni = 0; ni < nt; ++ni) {
-            for (int r = 0; r < XDNA_MMUL_R; ++r) {
-                for (int t = 0; t < XDNA_MMUL_T; ++t) {
-                    const size_t j = ((size_t) (mi * nt + ni) * XDNA_MMUL_R + r) * XDNA_MMUL_T + t;
-                    y[(size_t) (mi * XDNA_MMUL_R + r) * N + ni * XDNA_MMUL_T + t] = out[j];
-                }
-            }
-        }
-    }
-}
-
-// format and stage one universal launch: four packets, one per column, into the
-// feed ring. the weight side comes from the tensor's load-time cache when it has
-// one (a copy of the pre-packed block plus its band scales), and the activation
-// tile is requantized here because it changes every call. the head names int8 fmt
-// and the deferred scale count, the scales carry the per-band operand products
-// with the 4x the four multicast compute rows add folded out, and the payload is
-// the same tile-packed W and X the gemm feed uses, prefixed by the head and the
-// scale run. the activation tile is shared by the four columns, so it is
-// quantized once and written to each
-static void xdna_uni_stage(ggml_backend_xdna_device_context * dev, const ggml_tensor * src0,
-                           const ggml_tensor * src1, int64_t c0, int64_t rows, int64_t kb,
-                           int64_t ng, int cols, const struct ggml_xdna_geom & g, uint8_t * pack,
-                           const ggml_backend_xdna_uni_w * uni) {
+// pre-pack one submission's activation tile: the live rows of a (chunk, k tile)
+// rect quantized per 4-token band and tile-packed into the packet's X run once,
+// so every output column group that walks this tile copies the same bytes
+// instead of requantizing it. rows past the live rect stay zero in the tile grid
+// and contribute nothing to the dot, and only the live rows are visited
+static void xdna_uni_pack_acts(const ggml_tensor * src1, int64_t c0, int64_t rows, int64_t kb,
+                               const struct ggml_xdna_geom & g, int8_t * xtiles, float * sa,
+                               int8_t * scratch) {
     const int M = g.M;
-    const int N = g.N;
     const int K = g.K;
-    const int mt = M / XDNA_MMUL_R;   // activation bands (4 tokens)
-    const int nt = N / XDNA_MMUL_T;   // weight bands (8 outputs)
-
-    const size_t row_bytes = ggml_row_size(src0->type, src0->ne[0]);
-    const struct ggml_type_traits * qfns = ggml_get_type_traits(src0->type);
+    const int mt = M / XDNA_MMUL_R;
+    const int kt = K / XDNA_MMUL_S;
     const int64_t stride = src1->nb[1] / sizeof(float);
 
-    const int nb = mt * nt;           // deferred scale slots per packet
-    const size_t head = XDNA_UNI_HEAD_BYTES;
-    const size_t scale_off = head;
-    const size_t feed = head + (size_t) nb * 4;   // W start, then X at K*N
-
-    std::vector<int8_t> wq((size_t) K * N);
-    std::vector<int8_t> aq((size_t) K * M);
-    std::vector<float>  row((size_t) K);
-    std::vector<float>  sa(mt);
-    std::vector<float>  sw(nt);
-
-    // quantize acts per 4-token band: rows past the live rect stay zero, so a
-    // partial chunk pads with zeros and contributes nothing
+    // a partial chunk clears its tile once so the padded rows stay zero; a full
+    // chunk writes every run and needs no zeroing at all
+    if (rows < M) {
+        std::memset(xtiles, 0, (size_t) K * M);
+    }
     for (int mi = 0; mi < mt; ++mi) {
         float mx = 0.0f;
         for (int r = 0; r < XDNA_MMUL_R; ++r) {
@@ -2325,46 +2393,69 @@ static void xdna_uni_stage(ggml_backend_xdna_device_context * dev, const ggml_te
                 continue;
             }
             const float * xr = (const float *) src1->data + (size_t) (c0 + m) * stride + (size_t) kb * K;
-            for (int k = 0; k < K; ++k) {
-                const float a = xr[k] < 0.0f ? -xr[k] : xr[k];
-                if (a > mx) {
-                    mx = a;
-                }
+            const float a = xdna_maxabs_row(xr, K);
+            if (a > mx) {
+                mx = a;
             }
         }
-        if (mx <= 0.0f) {
-            sa[mi] = 0.0f;
+        sa[mi] = mx > 0.0f ? 127.0f / mx : 0.0f;
+        if (sa[mi] <= 0.0f) {
             continue;
         }
-        const float s = 127.0f / mx;
-        sa[mi] = s;
         for (int r = 0; r < XDNA_MMUL_R; ++r) {
             const int m = mi * XDNA_MMUL_R + r;
             if (m >= rows) {
-                for (int k = 0; k < K; ++k) {
-                    aq[(size_t) m * K + k] = 0;
-                }
                 continue;
             }
             const float * xr = (const float *) src1->data + (size_t) (c0 + m) * stride + (size_t) kb * K;
-            for (int k = 0; k < K; ++k) {
-                const float q = xr[k] * s;
-                aq[(size_t) m * K + k] = (int8_t) (q < -127.0f ? -127.0f : (q > 127.0f ? 127.0f : q));
+            xdna_quant_row(scratch, xr, K, sa[mi]);
+            // the row's runs land in its MMUL tile: (mi, k octant) tiles of R x S
+            // codes, this row's r-th code row inside each
+            int8_t * tile = xtiles + ((size_t) mi * kt * XDNA_MMUL_R + r) * XDNA_MMUL_S;
+            for (int s8 = 0; s8 < kt; ++s8) {
+                std::memcpy(tile + (size_t) s8 * (XDNA_MMUL_R * XDNA_MMUL_S),
+                            scratch + (size_t) s8 * XDNA_MMUL_S, XDNA_MMUL_S);
             }
         }
     }
+}
 
-    // the activation tile's tile-packed codes, shared by the four columns: pack
-    // them into a gemm-feed shaped buffer so the X run sits at K*N like the W
-    std::vector<int8_t> xpayload((size_t) K * (N + M), 0);
-    xdna_pack_acts(xpayload.data(), aq.data(), M, N, K);
+// format and stage one universal launch: four packets, one per column, written
+// straight into the feed BO's host view. the activation tile arrives pre-packed
+// (see xdna_uni_pack_acts), so a launch assembles each packet by memcpys of the
+// shared X block plus the column's cached W block; only a weight that never
+// went through the load-time cache pays a live requantization here. the head
+// names int8 fmt and the deferred scale count, the scales carry the per-band
+// operand products with the 4x the four multicast compute rows add folded out,
+// and the payload is the same tile-packed W and X the gemm feed uses
+static void xdna_uni_stage(const ggml_tensor * src0, int64_t kb, int64_t ng, int cols,
+                           const struct ggml_xdna_geom & g, uint8_t * pack,
+                           const ggml_backend_xdna_uni_w * uni, const int8_t * xtiles,
+                           const float * sa) {
+    const int M = g.M;
+    const int N = g.N;
+    const int K = g.K;
+    const int mt = M / XDNA_MMUL_R;   // activation bands (4 tokens)
+    const int nt = N / XDNA_MMUL_T;   // weight bands (8 outputs)
+
+    const size_t row_bytes = ggml_row_size(src0->type, src0->ne[0]);
+    const struct ggml_type_traits * qfns = ggml_get_type_traits(src0->type);
+
+    const int nb = mt * nt;           // deferred scale slots per packet
+    const size_t head = XDNA_UNI_HEAD_BYTES;
+    const size_t feed = head + (size_t) nb * 4;   // W start, then X at K*N
 
     for (int c = 0; c < XDNA_UNI_COLS; ++c) {
         uint8_t * pkt = pack + (size_t) c * XDNA_UNI_PKT_BYTES;
         const int64_t ni = ng + c;
 
+        if (c >= cols) {
+            std::memset(pkt, 0, XDNA_UNI_PKT_BYTES);
+            continue;
+        }
+
         // head: fmt, deferred scale count, k base, global scale, then padding
-        std::memset(pkt, 0, XDNA_UNI_HEAD_BYTES);
+        std::memset(pkt, 0, head);
         pkt[0] = 0;                       // fmt0 int8
         pkt[1] = (uint8_t) nb;            // deferred scale slots
         const uint16_t k_base = 0;        // k tiles are separate submissions summed on host
@@ -2372,33 +2463,29 @@ static void xdna_uni_stage(ggml_backend_xdna_device_context * dev, const ggml_te
         const float gscale = 1.0f;
         std::memcpy(pkt + 8, &gscale, sizeof(gscale));   // the core reads the f32 at byte 8
 
-        if (c >= cols) {
-            std::memset(pkt + head, 0, (size_t) XDNA_UNI_PKT_BYTES - head);
-            continue;
-        }
-
-        // the column's band scales: from the load-time cache when the tensor
-        // has one, otherwise encoded here for a weight that never went through
-        // the buffer's set path
-        const bool cached = uni && (int) uni->ntiles > ng + c && (int) uni->ktiles > kb;
+        // the column's band scales and W block: from the load-time cache when the
+        // tensor has one, otherwise encoded here for a weight that never went
+        // through the buffer's set path
         const float * sw_src = NULL;
+        const bool cached = uni && (int) uni->ntiles > ng + c && (int) uni->ktiles > kb;
         if (cached) {
             const size_t boff = ((size_t) kb * uni->ntiles + (size_t) (ng + c)) * uni->blk;
             std::memcpy(pkt + feed, uni->codes.data() + boff, uni->blk);
             sw_src = uni->scales.data() + ((size_t) kb * uni->ntiles + (size_t) (ng + c)) * uni->nb;
         } else if (qfns->to_float) {
             // quantize this column's N outputs per 8-output band
+            std::vector<int8_t> wq((size_t) K * N);
+            std::vector<float>  row((size_t) K);
+            std::vector<float>  sw(nt);
             for (int ni_l = 0; ni_l < nt; ++ni_l) {
                 float mx = 0.0f;
                 for (int t = 0; t < XDNA_MMUL_T; ++t) {
                     const int64_t nn = ni * N + ni_l * XDNA_MMUL_T + t;
                     qfns->to_float((const uint8_t *) src0->data + (size_t) nn * row_bytes + (size_t) kb * K,
                                    row.data(), K);
-                    for (int k = 0; k < K; ++k) {
-                        const float a = row[k] < 0.0f ? -row[k] : row[k];
-                        if (a > mx) {
-                            mx = a;
-                        }
+                    const float a = xdna_maxabs_row(row.data(), K);
+                    if (a > mx) {
+                        mx = a;
                     }
                 }
                 const float s = mx > 0.0f ? 127.0f / mx : 0.0f;
@@ -2408,9 +2495,10 @@ static void xdna_uni_stage(ggml_backend_xdna_device_context * dev, const ggml_te
                     const int64_t nn = ni * N + n;
                     qfns->to_float((const uint8_t *) src0->data + (size_t) nn * row_bytes + (size_t) kb * K,
                                    row.data(), K);
-                    for (int k = 0; k < K; ++k) {
-                        const float q = row[k] * s;
-                        wq[(size_t) n * K + k] = s > 0.0f ? (int8_t) (q < -127.0f ? -127.0f : (q > 127.0f ? 127.0f : q)) : (int8_t) 0;
+                    if (s > 0.0f) {
+                        xdna_quant_row(wq.data() + (size_t) n * K, row.data(), K, s);
+                    } else {
+                        std::memset(wq.data() + (size_t) n * K, 0, K);
                     }
                 }
             }
@@ -2431,21 +2519,22 @@ static void xdna_uni_stage(ggml_backend_xdna_device_context * dev, const ggml_te
                 const float s = (sa[mi] > 0.0f && sw_src[ni_l] > 0.0f)
                                     ? 0.25f / (sa[mi] * sw_src[ni_l])
                                     : 0.0f;
-                std::memcpy(pkt + scale_off + (size_t) (mi * nt + ni_l) * 4, &s, sizeof(s));
+                std::memcpy(pkt + head + (size_t) (mi * nt + ni_l) * 4, &s, sizeof(s));
             }
         }
 
-        // payload: the shared activation tile, tile-packed like the gemm feed
-        std::memcpy(pkt + feed + (size_t) K * N, xpayload.data() + (size_t) K * N, (size_t) K * M);
+        // payload: the pre-packed activation tile, tile-packed like the gemm feed
+        std::memcpy(pkt + feed + (size_t) K * N, xtiles, (size_t) K * M);
     }
 }
 
-// the universal path: one packet ABI, streamed and requantized per band at
-// staging time. a launch moves four 6416 B packets, one per column, and each
-// column's four compute rows multicast-consume its packet and add, so the host
-// folds the 4x into the deferred scales. the four columns are consecutive output
-// tiles; the k tiles are separate submissions summed on the host because the
-// deferred scales carry no k axis
+// the universal path: one packet ABI, the activations pre-packed once per
+// (chunk, k tile) and the weights streamed from the load-time cache per band.
+// a launch moves four 6416 B packets, one per column, and each column's four
+// compute rows multicast-consume its packet and add, so the host folds the 4x
+// into the deferred scales. the four columns are consecutive output tiles; the
+// k tiles are separate submissions summed on the host because the deferred
+// scales carry no k axis
 static int xdna_run_universal(ggml_backend_xdna_device_context * dev, ggml_tensor * node,
                               const struct xdna_plan & plan) {
     const ggml_backend_xdna_rt_geom & rt = dev->geoms[plan.geom];
@@ -2500,10 +2589,43 @@ static int xdna_run_universal(ggml_backend_xdna_device_context * dev, ggml_tenso
     const size_t feed_b = (size_t) XDNA_UNI_COLS * XDNA_UNI_PKT_BYTES;
     const size_t out_b = (size_t) XDNA_UNI_OUT_WORDS * sizeof(float);
 
-    std::vector<uint8_t> pack(feed_b, 0);
-    std::vector<float>   raw((size_t) XDNA_UNI_OUT_WORDS);
-    std::vector<float>   rect((size_t) M * N);
-    std::vector<float>   acc((size_t) n_tok * n_out, 0.0f);
+    // pre-pack every (chunk, k tile) activation tile once for the node: the
+    // column-group walk below visits the same tile for every ng, so the quantize
+    // and tile-pack cost is paid once per node instead of once per group
+    const int mt = M / XDNA_MMUL_R;
+    const int nt = N / XDNA_MMUL_T;
+    const int64_t subs = plan.k_tiles * plan.chunks;
+
+    std::vector<int8_t> xact((size_t) subs * K * M);
+    std::vector<float>  xsc((size_t) subs * mt);
+    std::vector<int8_t> act_scratch(K);
+
+    const auto t_mark = std::chrono::steady_clock::now();
+    for (int64_t t = 0; t < subs; ++t) {
+        const int64_t kb = t / plan.chunks;
+        const int64_t ck = t % plan.chunks;
+        xdna_uni_pack_acts(src1, ck * plan.chunk, xdna_chunk_rows(plan, n_tok, ck), kb, g,
+                           xact.data() + (size_t) t * K * M, xsc.data() + (size_t) t * mt,
+                           act_scratch.data());
+    }
+    if (xdna_perf_on) {
+        dev->perf_stage_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t_mark).count();
+    }
+
+    // staging assembles each launch straight in the ring BO's mapped host page;
+    // a BO without a host view keeps one staging page and pushes it per submit
+    std::vector<uint8_t> staging(feed_b, 0);
+    uint8_t * stage[XDNA_UNI_RING];
+    for (int s = 0; s < XDNA_UNI_RING; ++s) {
+        stage[s] = (uint8_t *) xdna_map(dev->bo_in_u[s]);
+        if (!stage[s]) {
+            stage[s] = staging.data();
+        }
+    }
+
+    std::vector<float> raw((size_t) XDNA_UNI_OUT_WORDS);
+    std::vector<float> acc((size_t) n_tok * n_out, 0.0f);
 
     // submissions walk (k tile, chunk) pairs and ring slot t % XDNA_UNI_RING
     // carries submission t: the slot is only restaged once the submission depth
@@ -2525,17 +2647,31 @@ static int xdna_run_universal(ggml_backend_xdna_device_context * dev, ggml_tenso
             const int64_t c0 = ck * plan.chunk;
             const int64_t rows = xdna_chunk_rows(plan, n_tok, ck);
             for (int c = 0; c < cols; ++c) {
+                const auto t_wait = std::chrono::steady_clock::now();
                 if (xdna_exec_read(run, dev->bo_out_u[s][c], raw.data(), out_b) != 0) {
                     return -1;
                 }
-                xdna_unpack_f32(rect.data(), raw.data(), M, N);
+                if (xdna_perf_on) {
+                    dev->perf_submit_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t_wait).count();
+                }
+                // the core leaves one tile per (4 tokens x 8 outputs): walk only
+                // the live rows and add each row's 8-float tile straight into
+                // the accumulator, so padded rows are never unpacked
                 const int64_t ni = ng + c;
+                const auto t_unpack = std::chrono::steady_clock::now();
                 for (int64_t m = 0; m < rows; ++m) {
+                    const int mi = (int) m / XDNA_MMUL_R;
+                    const int r = (int) m % XDNA_MMUL_R;
                     float * dst = acc.data() + (size_t) (c0 + m) * n_out + (size_t) ni * N;
-                    const float * src = rect.data() + (size_t) m * N;
-                    for (int n = 0; n < N; ++n) {
-                        dst[n] += src[n];
+                    for (int ni_l = 0; ni_l < nt; ++ni_l) {
+                        const float * src = raw.data() + ((size_t) (mi * nt + ni_l) * XDNA_MMUL_R + r) * XDNA_MMUL_T;
+                        xdna_tile_add(dst + (size_t) ni_l * XDNA_MMUL_T, src);
                     }
+                }
+                if (xdna_perf_on) {
+                    dev->perf_drain_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t_unpack).count();
                 }
             }
             return 0;
@@ -2557,19 +2693,28 @@ static int xdna_run_universal(ggml_backend_xdna_device_context * dev, ggml_tenso
             const int s = (int) (t % XDNA_UNI_RING);
             const int64_t kb = t / plan.chunks;
             const int64_t ck = t % plan.chunks;
-            const int64_t c0 = ck * plan.chunk;
             const int64_t rows = xdna_chunk_rows(plan, n_tok, ck);
 
-            std::memset(pack.data(), 0, feed_b);
-            xdna_uni_stage(dev, src0, src1, c0, rows, kb, ng, cols, g, pack.data(), uni);
-            xdna_h2d(dev->bo_in_u[s], pack.data(), 0, feed_b);
+            const auto t_stage = std::chrono::steady_clock::now();
+            xdna_uni_stage(src0, kb, ng, cols, g, stage[s], uni,
+                           xact.data() + (size_t) t * K * M, xsc.data() + (size_t) t * mt);
+            xdna_h2d(dev->bo_in_u[s], stage[s], 0, feed_b);
+            if (xdna_perf_on) {
+                dev->perf_stage_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t_stage).count();
+            }
             xdna_bind(run, 0, dev->bo_in_u[s]);
             for (int c = 0; c < XDNA_UNI_COLS; ++c) {
                 xdna_bind(run, c + 1, dev->bo_out_u[s][c]);
             }
 
+            const auto t_exec = std::chrono::steady_clock::now();
             if (xdna_exec(run) != 0) {
                 return -1;
+            }
+            if (xdna_perf_on) {
+                dev->perf_submit_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t_exec).count();
             }
             dev->submits++;
             dev->rows += (int64_t) cols * rows;
@@ -4185,6 +4330,13 @@ void ggml_backend_xdna_perf_report() {
             (unsigned long long) ctx->rows,
             (unsigned long long) ctx->padded_rows,
             (double) ctx->padded_rows / (double) ctx->rows);
+        if (xdna_perf_on) {
+            GGML_LOG_INFO("%s: %llu us activation staging, %llu us submit/wait, %llu us unpack/accumulate\n",
+                __func__,
+                (unsigned long long) ctx->perf_stage_us,
+                (unsigned long long) ctx->perf_submit_us,
+                (unsigned long long) ctx->perf_drain_us);
+        }
     }
 }
 
