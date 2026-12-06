@@ -1191,6 +1191,50 @@ static void add_rpc_devices(const std::string & servers) {
     }
 }
 
+// XDNA co-processor policy: the mode and the soft min-shape floors are
+// process-wide, set before the backend registry is ever queried
+static int xdna_min_m = 64;
+static int xdna_min_n = 128;
+static int xdna_min_k = 256;
+
+static void common_set_xdna_mode(int mode) {
+#ifdef GGML_USE_XDNA
+    ggml_backend_xdna_set_mode((enum ggml_xdna_mode) mode);
+#else
+    ggml_backend_load_all();
+    ggml_backend_reg_t xdna_reg = ggml_backend_reg_by_name("XDNA");
+    if (!xdna_reg) {
+        throw std::invalid_argument("XDNA backend is not available in this build");
+    }
+    typedef void (*ggml_backend_xdna_set_mode_t)(int mode);
+    ggml_backend_xdna_set_mode_t ggml_backend_xdna_set_mode_fn =
+        (ggml_backend_xdna_set_mode_t) ggml_backend_reg_get_proc_address(xdna_reg, "ggml_backend_xdna_set_mode");
+    if (!ggml_backend_xdna_set_mode_fn) {
+        throw std::invalid_argument("failed to find XDNA set mode function");
+    }
+    ggml_backend_xdna_set_mode_fn(mode);
+#endif
+}
+
+static void common_set_xdna_min_shape(int min_m, int min_n, int min_k) {
+#ifdef GGML_USE_XDNA
+    ggml_backend_xdna_set_min_shape(min_m, min_n, min_k);
+#else
+    ggml_backend_load_all();
+    ggml_backend_reg_t xdna_reg = ggml_backend_reg_by_name("XDNA");
+    if (!xdna_reg) {
+        throw std::invalid_argument("XDNA backend is not available in this build");
+    }
+    typedef void (*ggml_backend_xdna_set_min_shape_t)(int, int, int);
+    ggml_backend_xdna_set_min_shape_t ggml_backend_xdna_set_min_shape_fn =
+        (ggml_backend_xdna_set_min_shape_t) ggml_backend_reg_get_proc_address(xdna_reg, "ggml_backend_xdna_set_min_shape");
+    if (!ggml_backend_xdna_set_min_shape_fn) {
+        throw std::invalid_argument("failed to find XDNA set min shape function");
+    }
+    ggml_backend_xdna_set_min_shape_fn(min_m, min_n, min_k);
+#endif
+}
+
 bool common_params_to_map(int argc, char ** argv, llama_example ex, std::map<common_arg, std::string> & out_map) {
     common_params dummy_params;
     common_params_context ctx_arg = common_params_parser_init(dummy_params, ex, nullptr);
@@ -2695,32 +2739,48 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_RPC"));
     add_opt(common_arg(
-        {"--xdna-threads"}, "N",
-        string_format("number of CPU lanes the XDNA orchestration layer may take, its dispatcher lane inside the count "
-                      "(1 = dispatcher only, 0 = disable the XDNA backend entirely, default: %d)",
-                      0),
-        [](common_params & params, int value) {
-#ifdef GGML_USE_XDNA
-            // set before the registry is queried, so a 0 budget never opens an
-            // hw_context at all
-            ggml_backend_xdna_set_threads(value);
-#else
-            ggml_backend_load_all();
-            ggml_backend_reg_t xdna_reg = ggml_backend_reg_by_name("XDNA");
-            if (!xdna_reg) {
-                throw std::invalid_argument("XDNA backend is not available in this build");
+        {"--xdna-mode"}, "MODE",
+        "XDNA NPU co-processor mode: off = claim nothing, accel = inline submissions on the calling thread (default: accel)",
+        [](common_params & params, const std::string & value) {
+            if (value == "off") {
+                // set before the registry is queried, so an off mode never opens an
+                // hw_context at all
+                common_set_xdna_mode(0);
+            } else if (value == "accel") {
+                common_set_xdna_mode(1);
+            } else {
+                throw std::invalid_argument("failed to parse XDNA mode 'off' or 'accel'");
             }
-            typedef void (*ggml_backend_xdna_set_threads_t)(int n);
-            ggml_backend_xdna_set_threads_t ggml_backend_xdna_set_threads_fn =
-                (ggml_backend_xdna_set_threads_t) ggml_backend_reg_get_proc_address(xdna_reg, "ggml_backend_xdna_set_threads");
-            if (!ggml_backend_xdna_set_threads_fn) {
-                throw std::invalid_argument("failed to find XDNA set threads function");
-            }
-            ggml_backend_xdna_set_threads_fn(value);
-#endif
             GGML_UNUSED(params);
         }
-    ).set_env("LLAMA_ARG_XDNA_THREADS"));
+    ).set_env("LLAMA_ARG_XDNA_MODE"));
+    add_opt(common_arg(
+        {"--xdna-min-m"}, "N",
+        string_format("minimum token count for a node to run on the XDNA NPU (default: %d)", xdna_min_m),
+        [](common_params & params, int value) {
+            xdna_min_m = value < 1 ? 1 : value;
+            common_set_xdna_min_shape(xdna_min_m, xdna_min_n, xdna_min_k);
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_XDNA_MIN_M"));
+    add_opt(common_arg(
+        {"--xdna-min-n"}, "N",
+        string_format("minimum output width for a node to run on the XDNA NPU (default: %d)", xdna_min_n),
+        [](common_params & params, int value) {
+            xdna_min_n = value < 1 ? 1 : value;
+            common_set_xdna_min_shape(xdna_min_m, xdna_min_n, xdna_min_k);
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_XDNA_MIN_N"));
+    add_opt(common_arg(
+        {"--xdna-min-k"}, "N",
+        string_format("minimum reduction depth for a node to run on the XDNA NPU (default: %d)", xdna_min_k),
+        [](common_params & params, int value) {
+            xdna_min_k = value < 1 ? 1 : value;
+            common_set_xdna_min_shape(xdna_min_m, xdna_min_n, xdna_min_k);
+            GGML_UNUSED(params);
+        }
+    ).set_env("LLAMA_ARG_XDNA_MIN_K"));
     add_opt(common_arg(
         {"-lm", "--load-mode"}, "MODE",
         "model loading mode (default: auto)\n"

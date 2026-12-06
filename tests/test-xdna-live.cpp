@@ -1,22 +1,24 @@
 // live NPU run on the artifact's own geometry
 //
-// xdna_make_plan declines a node whose extents do not map onto a kernel slot,
-// so the ring, the submit, the read and the auto-restart queue only ever run
-// for the node the artifact was compiled for. this file builds that one node
-// and nothing else, which is what makes the hardware path observable:
+// xdna_make_plan declines a node whose extents do not map onto a kernel slot or
+// under the soft min-shape floors, so the inline ring only ever runs for the
+// node the artifact was compiled for. this file builds that one node and
+// nothing else, which is what makes the hardware path observable:
 //
 //   slot   64 x 32 x 64          M x N x K, the artifact's only kernel
 //   src0   q8_0 [K=64, N=32]    on a host buffer: the NPU reads the bytes llama
 //                                keeps there, and the repacked sidecar it stages
 //                                from is built on first use and reused after
-//   src1   f32  [K=64, T=128]   128 tokens: the policy floor, and two chunks
-//                                of the slot's M, so one counted auto-restart
-//                                launch covers the node
+//   src1   f32  [K=64, T=128]   128 tokens: two chunks of the slot's M, so the
+//                                ring walks them; the default floors (64/128/256)
+//                                decline the node, set_min_shape(1, 32, 64)
+//                                claims it
 //
 // run it on an AI-attached machine. off the hardware the backend registers no
 // device and the test skips itself.
 //
-// the test does not call ggml_backend_xdna_free: the device is left to the
+// the test does not call ggml_backend_xdna_free: the closing set_mode(OFF) call
+// releases the device, and a test that never reaches it leaves the device to the
 // atexit hook in ggml-xdna.cpp, which is what releases the hw_context and the
 // device at process exit
 
@@ -35,16 +37,16 @@ static const int K = 64;    // the slot's reduction depth
 static const int N = 32;    // the slot's output width
 static const int T = 128;   // tokens: the policy floor, two chunks of the slot's M
 
-// the offline gate: with the zero lane budget the backend must open nothing, and
-// the band requantization the staging feeds the packet must still track a direct
+// the offline gate: with the mode off the backend must open nothing, and the
+// band requantization the staging feeds the packet must still track a direct
 // fp32 matmul within the requantization error. runs on any machine
 static int xdna_test_offline() {
-    ggml_backend_xdna_set_threads(0);
+    ggml_backend_xdna_set_mode(GGML_XDNA_MODE_OFF);
     if (ggml_backend_xdna_init(nullptr, 0)) {
-        std::printf("FAIL: the zero lane budget still opened an XDNA device\n");
+        std::printf("FAIL: the off mode still opened an XDNA device\n");
         return 1;
     }
-    std::printf("--xdna-threads 0: no device, no hw_context\n");
+    std::printf("--xdna-mode off: no device, no hw_context\n");
 
     const struct ggml_type_traits * q8 = ggml_get_type_traits(GGML_TYPE_Q8_0);
     const size_t w_row = ggml_row_size(GGML_TYPE_Q8_0, K);
@@ -175,18 +177,14 @@ int main(int argc, char ** argv) {
         return xdna_test_offline();
     }
 
-    // the lane budget defaults to zero, which leaves the backend off: the live
-    // run asks for lanes explicitly, the way --xdna-threads N does in the server
-    int         threads  = 8;
+    // the mode defaults to accel, so the live run asks for nothing: the way the
+    // server's --xdna-mode default does
     const char * artifact = NULL;
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
-            threads = std::atoi(argv[++i]);
-        } else if (argv[i][0] != '-') {
+        if (argv[i][0] != '-') {
             artifact = argv[i];
         }
     }
-    ggml_backend_xdna_set_threads(threads);
 
     ggml_backend_xdna_device_t dev = ggml_backend_xdna_init(artifact, 0);
     if (!dev) {
@@ -196,8 +194,22 @@ int main(int argc, char ** argv) {
 
     ggml_backend_buffer_type_t buft = ggml_backend_xdna_get_buffer_type(dev);
 
-    // the weights sit on the NPU buffer, so ggml_backend_tensor_set runs the
-    // buffer's set path and the device keeps its own copy of the container
+    enum ggml_status st     = GGML_STATUS_FAILED;
+    enum ggml_status st2    = GGML_STATUS_FAILED;
+    enum ggml_status st3    = GGML_STATUS_FAILED;
+    size_t   missing  = 0;
+    size_t   off      = 0;
+    double   worst    = 0.0;
+    size_t   missing2 = 0;
+    size_t   off2     = 0;
+    double   worst2   = 0.0;
+    size_t   missing3 = 0;
+    size_t   off3     = 0;
+    double   worst3   = 0.0;
+
+    // the weights sit on the host buffer the device hands out: the co-processor
+    // reads the bytes llama.cpp keeps there, and the repacked sidecar it stages
+    // from is built on first use and reused after
     {
         struct ggml_init_params wp{
             /* .mem_size   = */ ggml_tensor_overhead()*2,
@@ -264,8 +276,23 @@ int main(int argc, char ** argv) {
             }
         }
 
+        // the default floors decline the node: K=64 is under min_k and N=32 is
+        // under min_n, so the sched keeps it on the CPU track
+        if (ggml_backend_dev_supports_op(dev, y)) {
+            std::printf("FAIL: the default floors accepted the 128 x 32 x 64 node\n");
+            return 1;
+        }
+        std::printf("default floors 64/128/256: the 128 x 32 x 64 node stays on the CPU\n");
+
+        // the floors that claim it: the node's own extents
+        ggml_backend_xdna_set_min_shape(1, 32, 64);
+        if (!ggml_backend_dev_supports_op(dev, y)) {
+            std::printf("FAIL: set_min_shape(1, 32, 64) still declined the node\n");
+            return 1;
+        }
+
         ggml_backend_t backend = ggml_backend_dev_init(dev, "");
-        const enum ggml_status st = ggml_backend_graph_compute(backend, gf);
+        st = ggml_backend_graph_compute(backend, gf);
         std::printf("graph_compute: %d\n", (int) st);
 
         // the universal core requantizes both operands per band, because its
@@ -343,9 +370,6 @@ int main(int argc, char ** argv) {
         }
 
         const float * got = (const float *) y->data;
-        size_t   missing = 0;
-        size_t   off     = 0;
-        double   worst   = 0.0;
         xdna_check_pass(got, ref, (size_t) N * T, missing, off, worst);
         std::printf("pass 1 (the sidecar is built here): elements: %d, unwritten: %zu, outside tolerance: %zu, worst abs err: %.6f\n",
                     N * T, missing, off, worst);
@@ -353,28 +377,96 @@ int main(int argc, char ** argv) {
         // the second pass is the cached fast path: staging copies the block the
         // first pass left in the sidecar rather than re-encoding the tensor, so
         // the same oracle has to hold again
-        const enum ggml_status st2 = ggml_backend_graph_compute(backend, gf);
-        size_t   missing2 = 0;
-        size_t   off2     = 0;
-        double   worst2   = 0.0;
+        st2 = ggml_backend_graph_compute(backend, gf);
         xdna_check_pass(got, ref, (size_t) N * T, missing2, off2, worst2);
         std::printf("pass 2 (the sidecar is copied): elements: %d, unwritten: %zu, outside tolerance: %zu, worst abs err: %.6f\n",
                     N * T, missing2, off2, worst2);
         ggml_backend_xdna_perf_report();
+
+        // the min_m floor at 1 also claims a single-token node: one submission,
+        // one live row, the rest of the band stays zero
+        {
+            struct ggml_init_params h2{
+                /* .mem_size   = */ ggml_tensor_overhead()*3 + ggml_graph_overhead(),
+                /* .mem_buffer = */ NULL,
+                /* .no_data    = */ true,
+            };
+            struct ggml_context * ctx_h2 = ggml_init(h2);
+            ggml_tensor * x2 = ggml_new_tensor_2d(ctx_h2, GGML_TYPE_F32, K, 1);
+            ggml_tensor * y2 = ggml_mul_mat(ctx_h2, w, x2);
+
+            ggml_backend_buffer_t buf_h2 = ggml_backend_alloc_ctx_tensors_from_buft(ctx_h2, ggml_backend_cpu_buffer_type());
+            if (!buf_h2) {
+                std::printf("FAIL: the host buffer refused the single-token batch\n");
+                return 1;
+            }
+            struct ggml_cgraph * gf2 = ggml_new_graph(ctx_h2);
+            ggml_build_forward_expand(gf2, y2);
+
+            std::vector<float> x2data(K);
+            for (int k = 0; k < K; ++k) {
+                x2data[k] = (float) ((int) (k * 53) % 199 - 99) / 99.0f;
+            }
+            ggml_backend_tensor_set(x2, x2data.data(), 0, x2data.size() * sizeof(float));
+            {
+                float * y2data = (float *) y2->data;
+                for (int i = 0; i < N; ++i) {
+                    y2data[i] = NAN;
+                }
+            }
+
+            st3 = ggml_backend_graph_compute(backend, gf2);
+
+            // staging scales the four-token band that carries the single live
+            // row: rows past it stay zero and the max is over the live row only
+            float mx = 0.0f;
+            for (int k = 0; k < K; ++k) {
+                const float v = x2data[k] < 0.0f ? -x2data[k] : x2data[k];
+                if (v > mx) {
+                    mx = v;
+                }
+            }
+            const float s2 = mx > 0.0f ? 127.0f / mx : 0.0f;
+            std::vector<float> ref2(N);
+            for (int n = 0; n < N; ++n) {
+                long long acc2 = 0;
+                for (int k = 0; k < K; ++k) {
+                    const float q = x2data[k] * s2;
+                    const int8_t qa2 = (int8_t) (q < -127.0f ? -127.0f : (q > 127.0f ? 127.0f : q));
+                    acc2 += (int) qw[(size_t) n * K + k] * (int) qa2;
+                }
+                const float sd = sw[n / 8] * s2;
+                ref2[n] = sd > 0.0f ? (float) acc2 / sd : 0.0f;
+            }
+            xdna_check_pass((const float *) y2->data, ref2, N, missing3, off3, worst3);
+            std::printf("T=1 node (min_m = 1): elements: %d, unwritten: %zu, outside tolerance: %zu, worst abs err: %.6f\n",
+                        N, missing3, off3, worst3);
+
+            ggml_backend_buffer_free(buf_h2);
+            ggml_free(ctx_h2);
+        }
 
         ggml_backend_free(backend);
         ggml_backend_buffer_free(buf_w);
         ggml_backend_buffer_free(buf_h);
         ggml_free(ctx_h);
         ggml_free(ctx_w);
-
-        if (st != GGML_STATUS_SUCCESS || st2 != GGML_STATUS_SUCCESS || missing != 0 || off != 0
-            || missing2 != 0 || off2 != 0) {
-            std::printf("FAIL: an NPU pass did not produce the node\n");
-            return 1;
-        }
-        std::printf("OK: the 64 x 32 x 64 slot ran the node on the NPU\n");
-        return 0;
     }
+
+    // the off mode takes any device that is still up down and opens nothing
+    ggml_backend_xdna_set_mode(GGML_XDNA_MODE_OFF);
+    if (ggml_backend_xdna_init(nullptr, 0)) {
+        std::printf("FAIL: the off mode still opened an XDNA device\n");
+        return 1;
+    }
+    std::printf("--xdna-mode off: no device, no hw_context\n");
+
+    if (st != GGML_STATUS_SUCCESS || st2 != GGML_STATUS_SUCCESS || st3 != GGML_STATUS_SUCCESS
+        || missing != 0 || off != 0 || missing2 != 0 || off2 != 0 || missing3 != 0 || off3 != 0) {
+        std::printf("FAIL: an NPU pass did not produce the node\n");
+        return 1;
+    }
+    std::printf("OK: the 64 x 32 x 64 slot ran the node inline on the NPU\n");
+    return 0;
 }
 

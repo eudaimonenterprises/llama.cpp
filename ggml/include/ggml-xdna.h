@@ -48,8 +48,16 @@ GGML_BACKEND_API ggml_backend_xdna_buffer_type_t ggml_backend_xdna_get_buffer_ty
 // micro-batch policy (process-wide, set before the first graph is built)
 GGML_BACKEND_API void ggml_backend_xdna_set_micro_batch(const int * sizes, int n);
 GGML_BACKEND_API void ggml_backend_xdna_set_geom_mode(bool exact_only, float max_pad_waste, int min_tokens);
-// the CPU lane budget for the orchestration layer (0 = every lane the SoC has)
-GGML_BACKEND_API void ggml_backend_xdna_set_threads(int n);
+// the backend is an inline co-processor: submissions run on the calling thread
+// and the process spawns no lanes of its own
+enum ggml_xdna_mode {
+    GGML_XDNA_MODE_OFF    = 0,   // claim nothing: no device and no hw_context
+    GGML_XDNA_MODE_ACCEL  = 1,   // inline submissions on the calling thread
+    GGML_XDNA_MODE_DEVICE = 2,   // reserved
+};
+GGML_BACKEND_API void ggml_backend_xdna_set_mode(enum ggml_xdna_mode mode);
+// soft min-shape thresholds: a node smaller than any of these stays on the CPU
+GGML_BACKEND_API void ggml_backend_xdna_set_min_shape(int min_m, int min_n, int min_k);
 GGML_BACKEND_API void ggml_backend_xdna_perf_report();
 
 // registration

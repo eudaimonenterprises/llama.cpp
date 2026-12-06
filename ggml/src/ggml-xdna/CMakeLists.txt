@@ -31,9 +31,9 @@ add_custom_command(
     VERBATIM
 )
 
-# the orchestration layer is part of the backend: its vector lanes are compiled
-# for the target's AVX-512 baseline, so zen.cpp links into the same archive
-ggml_add_backend_library(ggml-xdna ggml-xdna.cpp ggml-xdna-zen.cpp "${XDNA_ARTIFACT_BLOB}")
+# the backend is a single translation unit plus the embedded artifact blob: the
+# NPU runs inline on the calling thread, there is no lane pool to link in
+ggml_add_backend_library(ggml-xdna ggml-xdna.cpp "${XDNA_ARTIFACT_BLOB}")
 
 # the target hardware has AVX-512 and VNNI, so enable them unconditionally for the backend
 if (MSVC)

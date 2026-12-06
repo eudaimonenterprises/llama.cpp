@@ -3,7 +3,6 @@
 #include "ggml-backend-impl.h"
 #include "ggml-xdna-shim.h"
 #include "ggml-xdna-exec.h"
-#include "ggml-xdna-zen.h"
 
 #include <algorithm>
 #include <atomic>
@@ -80,6 +79,7 @@
 #define XDNA_UNI_OUT_WORDS    2048
 #define XDNA_UNI_COLS         4      // packet columns one launch moves
 #define XDNA_UNI_CHAIN        4      // compute rows summed per column
+#define XDNA_UNI_RING         4      // feed/output BO sets the inline ring keeps live
 
 using xdna_operand_t = std::conditional<XDNA_W_BYTES == 2, int16_t, int8_t>::type;
 
@@ -94,7 +94,10 @@ static struct ggml_xdna_policy {
     bool   exact_only    = false;        // reject plans that pad rows
     double max_pad_waste = XDNA_MAX_PAD_WASTE;
     int    min_tokens    = XDNA_MIN_TOKENS;
-    int    zen_lanes     = 0;            // CPU lanes the orchestration layer may take (0 = the backend is off)
+    ggml_xdna_mode mode  = GGML_XDNA_MODE_ACCEL;
+    int    min_m         = 64;           // soft floors: a node under any of these stays on the CPU
+    int    min_n         = 128;
+    int    min_k         = 256;
 } xdna_policy;
 
 // one kernel slot of the artifact plus one submission per ring slot
@@ -127,7 +130,8 @@ struct ggml_backend_xdna_device_context {
     ggml_backend_buffer_type_t buft;
     void * bo_in[XDNA_RING_SLOTS];
     void * bo_out[XDNA_RING_SLOTS];
-    void * bo_out_u[XDNA_UNI_COLS];               // the universal artifact's four f32 output BOs
+    void * bo_in_u[XDNA_UNI_RING];                    // the universal ring's feed BOs
+    void * bo_out_u[XDNA_UNI_RING][XDNA_UNI_COLS];    // and its per-slot f32 output BOs
     size_t ring_in_bytes;
     size_t ring_out_bytes;
     std::vector<uint8_t> zeros;                       // staging pad
@@ -2479,21 +2483,18 @@ static int xdna_run_universal(ggml_backend_xdna_device_context * dev, ggml_tenso
     const int64_t n_tok = node->ne[1];
 
     void * run = rt.run[0];
-    void * feed_bo = dev->bo_in[0];
-    if (!run || !feed_bo) {
+    if (!run) {
         return -1;
     }
-    for (int c = 0; c < XDNA_UNI_COLS; ++c) {
-        if (!dev->bo_out_u[c]) {
+    for (int s = 0; s < XDNA_UNI_RING; ++s) {
+        if (!dev->bo_in_u[s]) {
             return -1;
         }
-    }
-
-    // the four output BOs are bound once: a submission moves the feed page, not
-    // the handles, and xdna_xrt_exec re-stamps and re-points them each launch
-    xdna_bind(run, 0, feed_bo);
-    for (int c = 0; c < XDNA_UNI_COLS; ++c) {
-        xdna_bind(run, c + 1, dev->bo_out_u[c]);
+        for (int c = 0; c < XDNA_UNI_COLS; ++c) {
+            if (!dev->bo_out_u[s][c]) {
+                return -1;
+            }
+        }
     }
 
     const size_t feed_b = (size_t) XDNA_UNI_COLS * XDNA_UNI_PKT_BYTES;
@@ -2504,42 +2505,81 @@ static int xdna_run_universal(ggml_backend_xdna_device_context * dev, ggml_tenso
     std::vector<float>   rect((size_t) M * N);
     std::vector<float>   acc((size_t) n_tok * n_out, 0.0f);
 
+    // submissions walk (k tile, chunk) pairs and ring slot t % XDNA_UNI_RING
+    // carries submission t: the slot is only restaged once the submission depth
+    // deep is home, so staging runs up to depth ahead of the drain. a live
+    // auto-restart queue keeps the whole ring in flight; a one-shot launch
+    // retires before the next stage
     for (int64_t ng = 0; ng < plan.n_tiles; ng += XDNA_UNI_COLS) {
         std::fill(acc.begin(), acc.end(), 0.0f);
         const int cols = (int) std::min<int64_t>(XDNA_UNI_COLS, plan.n_tiles - ng);
+        const int64_t total = plan.k_tiles * plan.chunks;
 
-        for (int64_t kb = 0; kb < plan.k_tiles; ++kb) {
-            for (int64_t ck = 0; ck < plan.chunks; ++ck) {
-                const int64_t c0 = ck * plan.chunk;
-                const int64_t rows = xdna_chunk_rows(plan, n_tok, ck);
+        // one queue covers the group: the arm spends its iterations on the
+        // submissions this group will make
+        xdna_exec_arm(run, (int) total);
 
-                std::memset(pack.data(), 0, feed_b);
-                xdna_uni_stage(dev, src0, src1, c0, rows, kb, ng, cols, g, pack.data(), uni);
-                xdna_h2d(feed_bo, pack.data(), 0, feed_b);
-
-                if (xdna_exec(run) != 0) {
+        auto drain = [&](int64_t t) -> int {
+            const int s = (int) (t % XDNA_UNI_RING);
+            const int64_t ck = t % plan.chunks;
+            const int64_t c0 = ck * plan.chunk;
+            const int64_t rows = xdna_chunk_rows(plan, n_tok, ck);
+            for (int c = 0; c < cols; ++c) {
+                if (xdna_exec_read(run, dev->bo_out_u[s][c], raw.data(), out_b) != 0) {
                     return -1;
                 }
-                dev->submits++;
-                dev->rows += (int64_t) cols * rows;
-                dev->padded_rows += (int64_t) cols * rows;
-
-                if (xdna_wait(run, -1) != 0) {
-                    return -1;
-                }
-                for (int c = 0; c < cols; ++c) {
-                    xdna_d2h(dev->bo_out_u[c], raw.data(), 0, out_b);
-                    xdna_unpack_f32(rect.data(), raw.data(), M, N);
-                    const int64_t ni = ng + c;
-                    for (int64_t m = 0; m < rows; ++m) {
-                        float * dst = acc.data() + (size_t) (c0 + m) * n_out + (size_t) ni * N;
-                        const float * src = rect.data() + (size_t) m * N;
-                        for (int n = 0; n < N; ++n) {
-                            dst[n] += src[n];
-                        }
+                xdna_unpack_f32(rect.data(), raw.data(), M, N);
+                const int64_t ni = ng + c;
+                for (int64_t m = 0; m < rows; ++m) {
+                    float * dst = acc.data() + (size_t) (c0 + m) * n_out + (size_t) ni * N;
+                    const float * src = rect.data() + (size_t) m * N;
+                    for (int n = 0; n < N; ++n) {
+                        dst[n] += src[n];
                     }
                 }
             }
+            return 0;
+        };
+
+        int64_t drained = 0;
+        for (int64_t t = 0; t < total; ++t) {
+            // the queue went live on the first counted launch: only then may
+            // staging run the whole ring ahead of the drain
+            const bool live = ((xdna_run_rt *) run)->queued == 1;
+            const int depth = live ? XDNA_UNI_RING : 1;
+            while (t - drained >= depth) {
+                if (drain(drained) != 0) {
+                    return -1;
+                }
+                ++drained;
+            }
+
+            const int s = (int) (t % XDNA_UNI_RING);
+            const int64_t kb = t / plan.chunks;
+            const int64_t ck = t % plan.chunks;
+            const int64_t c0 = ck * plan.chunk;
+            const int64_t rows = xdna_chunk_rows(plan, n_tok, ck);
+
+            std::memset(pack.data(), 0, feed_b);
+            xdna_uni_stage(dev, src0, src1, c0, rows, kb, ng, cols, g, pack.data(), uni);
+            xdna_h2d(dev->bo_in_u[s], pack.data(), 0, feed_b);
+            xdna_bind(run, 0, dev->bo_in_u[s]);
+            for (int c = 0; c < XDNA_UNI_COLS; ++c) {
+                xdna_bind(run, c + 1, dev->bo_out_u[s][c]);
+            }
+
+            if (xdna_exec(run) != 0) {
+                return -1;
+            }
+            dev->submits++;
+            dev->rows += (int64_t) cols * rows;
+            dev->padded_rows += (int64_t) cols * rows;
+        }
+        while (drained < total) {
+            if (drain(drained) != 0) {
+                return -1;
+            }
+            ++drained;
         }
 
         for (int64_t m = 0; m < n_tok; ++m) {
@@ -2627,9 +2667,6 @@ static bool xdna_make_plan(ggml_backend_xdna_device_context * dev, const ggml_te
     const int64_t n_out = node->ne[0];
     const int64_t n_tok = node->ne[1];   // the token axis of a MUL_MAT node is ne[1]
 
-    if (n_tok < xdna_policy.min_tokens) {
-        return false;
-    }
     if (xdna_engine_of(dev->rt) != 1 && K % XDNA_TILE) {
         return false;
     }
@@ -2646,6 +2683,11 @@ static bool xdna_make_plan(ggml_backend_xdna_device_context * dev, const ggml_te
         if (K % g.K || n_out % g.N || !xdna_geom_fit(g.M, g.N, g.K)) {
             return false;
         }
+        // the soft floors: the inline co-processor still pays a per-command tax,
+        // so a node under any floor stays on the CPU track
+        if (n_tok < xdna_policy.min_m || n_out < xdna_policy.min_n || K < xdna_policy.min_k) {
+            return false;
+        }
         plan->geom    = 0;
         plan->chunk   = g.M;
         plan->chunks  = (n_tok + g.M - 1) / g.M;
@@ -2653,6 +2695,10 @@ static bool xdna_make_plan(ggml_backend_xdna_device_context * dev, const ggml_te
         plan->n_tiles = n_out / g.N;
         const int64_t launches = (K / g.K) * ((n_out / g.N + XDNA_UNI_COLS - 1) / XDNA_UNI_COLS) * plan->chunks;
         return launches <= XDNA_MAX_SUBMISSIONS;
+    }
+
+    if (n_tok < xdna_policy.min_tokens) {
+        return false;
     }
 
     int      best       = -1;
@@ -2998,17 +3044,24 @@ static void xdna_ring_reserve_all(ggml_backend_xdna_device_context * dev) {
         // engine 1 writes int32 accumulators, engine 2 float: both 4 bytes
         out = std::max(out, xdna_out_bytes(g.M, g.N, g.K));
     }
-    // the universal artifact owns four f32 output BOs for its whole life: a
-    // launch writes one 2048-word rect per column, and its feed ring must hold
-    // one launch's four packets
+    // the universal artifact owns one feed and four output BOs per ring slot:
+    // a launch writes one 2048-word rect per column, and its feed ring must
+    // hold one launch's four packets
     if (!dev->geoms.empty() && xdna_is_universal(dev->geoms[0].g)) {
-        in = std::max(in, (size_t) XDNA_UNI_COLS * XDNA_UNI_PKT_BYTES);
-        for (int c = 0; c < XDNA_UNI_COLS; ++c) {
-            dev->bo_out_u[c] = xdna_bo(dev->rt, (size_t) XDNA_UNI_OUT_WORDS * sizeof(float));
-            if (!dev->bo_out_u[c]) {
-                GGML_ABORT("%s: could not reserve a universal output BO\n", __func__);
+        const size_t uni_in = (size_t) XDNA_UNI_COLS * XDNA_UNI_PKT_BYTES;
+        in = std::max(in, uni_in);
+        for (int s = 0; s < XDNA_UNI_RING; ++s) {
+            dev->bo_in_u[s] = xdna_bo(dev->rt, uni_in);
+            if (!dev->bo_in_u[s]) {
+                GGML_ABORT("%s: could not reserve a universal feed BO\n", __func__);
             }
-            xdna_bo_stamp(dev->bo_out_u[c]);
+            for (int c = 0; c < XDNA_UNI_COLS; ++c) {
+                dev->bo_out_u[s][c] = xdna_bo(dev->rt, (size_t) XDNA_UNI_OUT_WORDS * sizeof(float));
+                if (!dev->bo_out_u[s][c]) {
+                    GGML_ABORT("%s: could not reserve a universal output BO\n", __func__);
+                }
+                xdna_bo_stamp(dev->bo_out_u[s][c]);
+            }
         }
     }
     xdna_ring_reserve(dev, in, out);
@@ -3294,90 +3347,6 @@ static int xdna_run_ingest(ggml_backend_xdna_device_context * dev, ggml_tensor *
 }
 
 // ---------------------------------------------------------------------------
-// the orchestration layer
-//
-// one engine per process, opened with the device and closed with it: it splits a
-// node into coordinate tiles and lifts each rect across the NPU bridge and the
-// AVX-512 lanes. the driver's own chunk ring stays the path for everything the
-// layer declines, so a lifted node and a ring node read the same artifact
-// ---------------------------------------------------------------------------
-
-// the families the layer can run end to end: a container its codec decodes and
-// that travels as the ggml block as it stands, which is both what its CPU lanes
-// read and what the shared packet writer ships
-static int xdna_zen_fmt_of(enum ggml_type type) {
-    switch (type) {
-        case GGML_TYPE_Q8_0:
-            return XDNA_ZEN_F_Q8_0;
-        default:
-            return -1;
-    }
-}
-
-static XdnaZenEngine * zen_engine = nullptr;
-
-// whether a node can be lifted: the layer's rects own the whole reduction, so a
-// k split is out, and its activation side is one grid shared by every lane, so
-// the batch and the destination have to be contiguous
-static bool xdna_zen_can_lift(ggml_backend_xdna_device_context * dev, const ggml_tensor * node,
-                              const struct xdna_plan & plan) {
-    if (!zen_engine || !zen_engine->npu()->ready() || plan.k_tiles > 1 || plan.n_tiles > 1) {
-        return false;
-    }
-    if (xdna_zen_fmt_of(node->src[0]->type) < 0) {
-        return false;
-    }
-    const ggml_backend_xdna_rt_geom & rt = dev->geoms[plan.geom];
-    // the universal packet ABI is not the ingestion container the layer's bridge
-    // stages, so a universal node always runs on the driver's chunk ring
-    if (xdna_is_universal(rt.g) || rt.g.M < XDNA_ZEN_K_BLOCK) {
-        return false;
-    }
-    return node->src[1]->nb[1] == (size_t) node->src[0]->ne[0] * sizeof(float)
-        && node->nb[1] == (size_t) node->ne[0] * sizeof(float);
-}
-
-static int xdna_zen_run(ggml_backend_xdna_device_context * dev, ggml_tensor * node,
-                        const struct xdna_plan & plan) {
-    const ggml_backend_xdna_rt_geom & rt = dev->geoms[plan.geom];
-    const struct ggml_xdna_geom & g = rt.g;
-
-    xdna_zen_node n{};
-    n.fmt         = xdna_zen_fmt_of(node->src[0]->type);
-    n.wbytes      = (const uint8_t *) node->src[0]->data;
-    n.x           = (const float *) node->src[1]->data;
-    n.y           = (float *) node->data;
-    n.n_out       = node->ne[0];
-    n.tokens      = node->ne[1];
-    n.k           = node->src[0]->ne[0];
-    n.w_pitch     = (int64_t) ggml_row_size(node->src[0]->type, n.k);
-    n.y_pitch     = node->ne[0];
-    n.feed_bo     = dev->bo_in[0];
-    n.out_bo      = dev->bo_out[0];
-    n.slot_m      = g.M;
-    n.weight_type = (int) node->src[0]->type;
-
-    // one row band covers the slot's whole width, so every rect the triage
-    // pushes is a packet the core reads as N rows, and the token bands stay
-    // inside the slot's M
-    zen_engine->triage()->set_shape(g.N, XDNA_ZEN_K_BLOCK);
-    const int64_t bands = (node->ne[1] + XDNA_ZEN_K_BLOCK - 1) / XDNA_ZEN_K_BLOCK;
-    if (zen_engine->npu()->rearm((int) (bands + 1)) != 0) {
-        return -1;
-    }
-
-    uint64_t seq = 0;
-    if (zen_engine->ingest(n, &seq) < 0) {
-        return -1;
-    }
-    if (zen_engine->complete(seq, XDNA_ZEN_WAIT_MS) != 0) {
-        GGML_LOG_WARN("%s: the lifted node %s did not report within %d ms\n", __func__, node->name, XDNA_ZEN_WAIT_MS);
-        return -1;
-    }
-    return 0;
-}
-
-// ---------------------------------------------------------------------------
 // buffer: one BO per ggml buffer, host-visible through xdna_map
 // ---------------------------------------------------------------------------
 
@@ -3619,10 +3588,7 @@ static enum ggml_status ggml_backend_xdna_graph_compute(ggml_backend_t backend, 
         // ingestion slot takes the packet the host formats rather than the
         // repacked operands and the int32 partials the gemm slots leave behind
         if (xdna_is_ingest(g)) {
-            const int rc = xdna_zen_can_lift(dev, node, plan)
-                               ? xdna_zen_run(dev, node, plan)
-                               : xdna_run_ingest(dev, node, plan);
-            if (rc != 0) {
+            if (xdna_run_ingest(dev, node, plan) != 0) {
                 GGML_ABORT("%s: the ingestion run failed for %s\n", __func__, node->name);
             }
             continue;
@@ -3877,8 +3843,11 @@ static void * ggml_backend_xdna_get_proc_address(ggml_backend_reg_t reg, const c
     if (std::strcmp(name, "ggml_backend_xdna_set_geom_mode") == 0) {
         return (void *) ggml_backend_xdna_set_geom_mode;
     }
-    if (std::strcmp(name, "ggml_backend_xdna_set_threads") == 0) {
-        return (void *) ggml_backend_xdna_set_threads;
+    if (std::strcmp(name, "ggml_backend_xdna_set_mode") == 0) {
+        return (void *) ggml_backend_xdna_set_mode;
+    }
+    if (std::strcmp(name, "ggml_backend_xdna_set_min_shape") == 0) {
+        return (void *) ggml_backend_xdna_set_min_shape;
     }
     return NULL;
 
@@ -4023,24 +3992,6 @@ static ggml_backend_dev_t xdna_add_device(const char * artifact) {
     // partition table, so growing them mid-graph is what exhausts it
     xdna_ring_reserve_all(ctx);
 
-    // the orchestration layer opens once per process, on the context and the
-    // artifact this device just brought up: it lifts a node's rects across the
-    // NPU bridge and the AVX-512 lanes, and the driver's ring stays the path
-    // for everything it declines
-    if (!zen_engine) {
-        xdna_zen_attach_context(rt);
-        zen_engine = new XdnaZenEngine();
-        // the bridge resolves its kernel by name in the artifact: a universal
-        // artifact names its core gemm_packed, an ingestion artifact ingest_multi.
-        // the layer stays configured either way as the shared-memory co-processor;
-        // a universal node is declined for the lift and runs on the ring
-        const char * zen_kernel = !ctx->geoms.empty() && xdna_is_universal(ctx->geoms[0].g)
-                                  ? "gemm_packed" : "ingest_multi";
-        if (zen_engine->configure_lanes(xdna_policy.zen_lanes, artifact, zen_kernel) < 0) {
-            GGML_LOG_WARN("%s: the orchestration layer is offline, every node runs on the ring\n", __func__);
-        }
-    }
-
     ggml_backend_dev_t dev = new ggml_backend_device{
         /* .iface   = */ ggml_backend_xdna_device_i,
         /* .reg     = */ &ggml_backend_xdna_reg_s,
@@ -4066,18 +4017,15 @@ static void xdna_free_device(ggml_backend_dev_t dev) {
         xdna_exec_close(ctx->bo_in[s]);
         xdna_exec_close(ctx->bo_out[s]);
     }
-    for (int c = 0; c < XDNA_UNI_COLS; ++c) {
-        xdna_exec_close(ctx->bo_out_u[c]);
+    for (int s = 0; s < XDNA_UNI_RING; ++s) {
+        xdna_exec_close(ctx->bo_in_u[s]);
+        for (int c = 0; c < XDNA_UNI_COLS; ++c) {
+            xdna_exec_close(ctx->bo_out_u[s][c]);
+        }
     }
     if (ctx->buft) {
         delete (ggml_backend_xdna_buffer_type_context *) ctx->buft->context;
         delete ctx->buft;
-    }
-    // the engine's threads must leave before the context they drive does
-    if (zen_engine) {
-        zen_engine->shutdown();
-        delete zen_engine;
-        zen_engine = nullptr;
     }
     // the context is what owes the runtime its hw_context and device back
     xdna_exec_close(ctx->rt);
@@ -4142,8 +4090,8 @@ ggml_backend_xdna_device_t ggml_backend_xdna_get_device(uint32_t i) {
 // enumerated
 ggml_backend_xdna_device_t ggml_backend_xdna_init(const char * artifact, uint32_t device) {
     GGML_UNUSED(device);
-    if (xdna_policy.zen_lanes == 0) {
-        return NULL;    // the lane budget asked for nothing: no device, no hw_context
+    if (xdna_policy.mode == GGML_XDNA_MODE_OFF) {
+        return NULL;    // the mode is off: no device, no hw_context
     }
     if (!artifact || !*artifact) {
         artifact = std::getenv("GGML_XDNA_ARTIFACT");
@@ -4202,10 +4150,10 @@ void ggml_backend_xdna_set_geom_mode(bool exact_only, float max_pad_waste, int m
     }
 }
 
-void ggml_backend_xdna_set_threads(int n) {
-    xdna_policy.zen_lanes = n >= 0 ? n : 1;
-    if (xdna_policy.zen_lanes == 0) {
-        // the budget is read before the registry is ever queried, so normally no
+void ggml_backend_xdna_set_mode(enum ggml_xdna_mode mode) {
+    xdna_policy.mode = mode;
+    if (mode == GGML_XDNA_MODE_OFF) {
+        // the mode is read before the registry is ever queried, so normally no
         // device exists yet and this loop is empty; free any that beat the flag
         // by construction. the registry registers this backend itself (it calls
         // ggml_backend_xdna_reg()), so there is nothing to take out of it here
@@ -4214,6 +4162,13 @@ void ggml_backend_xdna_set_threads(int n) {
         }
         xdna_devs.clear();
     }
+}
+
+// the soft floors are clamped at 1: a zero floor would claim every node
+void ggml_backend_xdna_set_min_shape(int min_m, int min_n, int min_k) {
+    xdna_policy.min_m = std::max(1, min_m);
+    xdna_policy.min_n = std::max(1, min_n);
+    xdna_policy.min_k = std::max(1, min_k);
 }
 
 // padded rows make the cost of the static geometry visible: the NPU only wins when
@@ -4238,8 +4193,8 @@ void ggml_backend_xdna_perf_report() {
 // written, the registry is empty and the backend claims nothing, which is
 // the intended host-stub behaviour
 ggml_backend_reg_t ggml_backend_xdna_reg() {
-    if (xdna_devs.empty() && xdna_policy.zen_lanes == 0) {
-        return NULL;    // the lane budget asked for nothing: the registry stays empty
+    if (xdna_devs.empty() && xdna_policy.mode == GGML_XDNA_MODE_OFF) {
+        return NULL;    // the mode is off: the registry stays empty
     }
     if (xdna_devs.empty()) {
         const char * artifact = std::getenv("GGML_XDNA_ARTIFACT");
