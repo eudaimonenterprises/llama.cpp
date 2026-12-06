@@ -14,6 +14,11 @@
 //                                decline the node, set_min_shape(1, 32, 64)
 //                                claims it
 //
+// the file then repeats the slot for MUL_MAT_ID: stacked q8_0 experts [K, N, 4]
+// with ids [2, 7] on host, one broadcast [K, 1, 7] batch and one per-slot,
+// per-token [K, 2, 7] batch, so the routed bucket / scatter path runs on the
+// same kernel
+//
 // run it on an AI-attached machine. off the hardware the backend registers no
 // device and the test skips itself.
 //
@@ -31,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 static const int K = 64;    // the slot's reduction depth
@@ -197,6 +203,7 @@ int main(int argc, char ** argv) {
     enum ggml_status st     = GGML_STATUS_FAILED;
     enum ggml_status st2    = GGML_STATUS_FAILED;
     enum ggml_status st3    = GGML_STATUS_FAILED;
+    enum ggml_status st4    = GGML_STATUS_FAILED;
     size_t   missing  = 0;
     size_t   off      = 0;
     double   worst    = 0.0;
@@ -206,6 +213,12 @@ int main(int argc, char ** argv) {
     size_t   missing3 = 0;
     size_t   off3     = 0;
     double   worst3   = 0.0;
+    size_t   missing4 = 0;
+    size_t   off4     = 0;
+    double   worst4   = 0.0;
+    size_t   missing5 = 0;
+    size_t   off5     = 0;
+    double   worst5   = 0.0;
 
     // the weights sit on the host buffer the device hands out: the co-processor
     // reads the bytes llama.cpp keeps there, and the repacked sidecar it stages
@@ -446,6 +459,218 @@ int main(int argc, char ** argv) {
             ggml_free(ctx_h2);
         }
 
+        // MUL_MAT_ID: stacked expert weights [K, N, n_experts] on a host
+        // buffer, ids [n_expert_used, n_tokens] on a host buffer, and both
+        // activation layouts the MoE experts use: gate / up experts broadcast
+        // one row per token (src1 [K, 1, T]), down experts carry one row per
+        // slot and per token (src1 [K, S, T]). the token count is unaligned
+        // and every expert receives several routed pairs
+        {
+            const int E = 4;      // stacked experts
+            const int S = 2;      // routed experts per token
+            const int TID = 7;    // unaligned token count
+
+            struct ggml_init_params w3{
+                /* .mem_size   = */ ggml_tensor_overhead()*2,
+                /* .mem_buffer = */ NULL,
+                /* .no_data    = */ true,
+            };
+            struct ggml_context * ctx_w3 = ggml_init(w3);
+            ggml_tensor * we = ggml_new_tensor_3d(ctx_w3, GGML_TYPE_Q8_0, K, N, E);
+
+            ggml_backend_buffer_t buf_w3 = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w3, buft);
+            if (!buf_w3) {
+                std::printf("FAIL: the XDNA buffer refused the expert stack\n");
+                return 1;
+            }
+
+            const size_t w_row_e = ggml_row_size(GGML_TYPE_Q8_0, K);
+            std::vector<uint8_t> webytes(w_row_e * (size_t) N * E);
+            std::vector<std::vector<float>> wref((size_t) E);
+            std::vector<float> erow(K);
+            for (int e = 0; e < E; ++e) {
+                wref[e].resize((size_t) K * N);
+                for (int n = 0; n < N; ++n) {
+                    for (int k = 0; k < K; ++k) {
+                        erow[k] = (float) ((k + 3 * n + 7 * e) % 13 - 6) / 6.0f;
+                    }
+                    q8->from_float_ref(erow.data(), webytes.data() + ((size_t) e * N + n) * w_row_e, K);
+                    q8->to_float(webytes.data() + ((size_t) e * N + n) * w_row_e, wref[e].data() + (size_t) n * K, K);
+                }
+            }
+            ggml_backend_tensor_set(we, webytes.data(), 0, webytes.size());
+
+            struct ggml_init_params h3{
+                /* .mem_size   = */ ggml_tensor_overhead()*5 + ggml_graph_overhead(),
+                /* .mem_buffer = */ NULL,
+                /* .no_data    = */ true,
+            };
+            struct ggml_context * ctx_h3 = ggml_init(h3);
+            ggml_tensor * ids = ggml_new_tensor_2d(ctx_h3, GGML_TYPE_I32, S, TID);
+            ggml_tensor * xb  = ggml_new_tensor_3d(ctx_h3, GGML_TYPE_F32, K, 1, TID);
+            ggml_tensor * xs  = ggml_new_tensor_3d(ctx_h3, GGML_TYPE_F32, K, S, TID);
+            ggml_tensor * yb  = ggml_mul_mat_id(ctx_h3, we, xb, ids);
+            ggml_tensor * ys  = ggml_mul_mat_id(ctx_h3, we, xs, ids);
+
+            ggml_backend_buffer_t buf_h3 = ggml_backend_alloc_ctx_tensors_from_buft(ctx_h3, ggml_backend_cpu_buffer_type());
+            if (!buf_h3) {
+                std::printf("FAIL: the host buffer refused the routed batch\n");
+                return 1;
+            }
+
+            std::vector<int32_t> idsel((size_t) S * TID);
+            for (int t = 0; t < TID; ++t) {
+                for (int s = 0; s < S; ++s) {
+                    idsel[(size_t) s + (size_t) t * S] = (t + s) % E;
+                }
+            }
+            ggml_backend_tensor_set(ids, idsel.data(), 0, idsel.size() * sizeof(int32_t));
+
+            std::vector<float> xbdata((size_t) K * TID);
+            for (size_t i = 0; i < xbdata.size(); ++i) {
+                xbdata[i] = (float) ((int) (i * 41) % 199 - 99) / 99.0f;
+            }
+            ggml_backend_tensor_set(xb, xbdata.data(), 0, xbdata.size() * sizeof(float));
+
+            std::vector<float> xsdata((size_t) K * S * TID);
+            for (size_t i = 0; i < xsdata.size(); ++i) {
+                xsdata[i] = (float) ((int) (i * 29) % 197 - 98) / 98.0f;
+            }
+            ggml_backend_tensor_set(xs, xsdata.data(), 0, xsdata.size() * sizeof(float));
+
+            if (!ggml_backend_dev_supports_op(dev, yb) || !ggml_backend_dev_supports_op(dev, ys)) {
+                std::printf("FAIL: the floors rejected the routed nodes\n");
+                return 1;
+            }
+
+            struct ggml_cgraph * gf3 = ggml_new_graph(ctx_h3);
+            ggml_build_forward_expand(gf3, yb);
+            ggml_build_forward_expand(gf3, ys);
+
+            {
+                float * ydata = (float *) yb->data;
+                for (size_t i = 0; i < (size_t) N * S * TID; ++i) {
+                    ydata[i] = NAN;
+                }
+                ydata = (float *) ys->data;
+                for (size_t i = 0; i < (size_t) N * S * TID; ++i) {
+                    ydata[i] = NAN;
+                }
+            }
+
+            st4 = ggml_backend_graph_compute(backend, gf3);
+
+            // the oracle reproduces what the staging does: pairs bucketed by
+            // expert in scan order (token outer, slot inner), activation rows
+            // gathered and band-quantized per 4-row band of the GATHERED rows,
+            // weights band-quantized per 8-output band of the expert slice,
+            // the raw int dot undone by both scales
+            std::vector<std::pair<int, int>> bucket[E];
+            for (int t = 0; t < TID; ++t) {
+                for (int s = 0; s < S; ++s) {
+                    bucket[idsel[(size_t) s + (size_t) t * S]].push_back({ s, t });
+                }
+            }
+
+            auto oracle = [&](const float * xbytes, int slots_x, int toks_x, std::vector<float> & out) {
+                for (int e = 0; e < E; ++e) {
+                    const std::vector<std::pair<int, int>> & rows = bucket[e];
+                    const int rows_e = (int) rows.size();
+                    std::vector<float> sw(N / 8, 0.0f);
+                    std::vector<int8_t> qw((size_t) K * N);
+                    for (int b = 0; b < N / 8; ++b) {
+                        float mx = 0.0f;
+                        for (int t8 = 0; t8 < 8; ++t8) {
+                            const int n = b * 8 + t8;
+                            for (int k = 0; k < K; ++k) {
+                                const float v = wref[e][(size_t) n * K + k];
+                                const float a = v < 0.0f ? -v : v;
+                                if (a > mx) {
+                                    mx = a;
+                                }
+                            }
+                        }
+                        const float s = mx > 0.0f ? 127.0f / mx : 0.0f;
+                        sw[b] = s;
+                        for (int t8 = 0; t8 < 8; ++t8) {
+                            const int n = b * 8 + t8;
+                            for (int k = 0; k < K; ++k) {
+                                const float q = wref[e][(size_t) n * K + k] * s;
+                                qw[(size_t) n * K + k] = (int8_t) (q < -127.0f ? -127.0f : (q > 127.0f ? 127.0f : q));
+                            }
+                        }
+                    }
+                    std::vector<float> sa((rows_e + 3) / 4, 0.0f);
+                    std::vector<int8_t> qa((size_t) K * rows_e);
+                    for (int mi = 0; mi * 4 < rows_e; ++mi) {
+                        float mx = 0.0f;
+                        for (int r = 0; r < 4; ++r) {
+                            const int m = mi * 4 + r;
+                            if (m >= rows_e) {
+                                continue;
+                            }
+                            const int row = (rows[m].first % slots_x) + (rows[m].second % toks_x) * slots_x;
+                            for (int k = 0; k < K; ++k) {
+                                const float v = xbytes[(size_t) row * K + k];
+                                const float a = v < 0.0f ? -v : v;
+                                if (a > mx) {
+                                    mx = a;
+                                }
+                            }
+                        }
+                        const float s = mx > 0.0f ? 127.0f / mx : 0.0f;
+                        sa[mi] = s;
+                        for (int r = 0; r < 4; ++r) {
+                            const int m = mi * 4 + r;
+                            if (m >= rows_e) {
+                                continue;
+                            }
+                            const int row = (rows[m].first % slots_x) + (rows[m].second % toks_x) * slots_x;
+                            for (int k = 0; k < K; ++k) {
+                                const float q = xbytes[(size_t) row * K + k] * s;
+                                qa[(size_t) m * K + k] = (int8_t) (q < -127.0f ? -127.0f : (q > 127.0f ? 127.0f : q));
+                            }
+                        }
+                    }
+                    for (int m = 0; m < rows_e; ++m) {
+                        const int s = rows[m].first;
+                        const int t = rows[m].second;
+                        for (int n = 0; n < N; ++n) {
+                            long long acc = 0;
+                            for (int k = 0; k < K; ++k) {
+                                acc += (int) qw[(size_t) n * K + k] * (int) qa[(size_t) m * K + k];
+                            }
+                            const float sd = sw[n / 8] * sa[m / 4];
+                            // the core scales the int dot by the deferred
+                            // reciprocal 0.25 / (sa * sw) and the four multicast
+                            // rows add, so the oracle multiplies rather than
+                            // divides to stay bit-exact with the kernel
+                            out[(size_t) n + (size_t) s * N + (size_t) t * S * N] =
+                                sd > 0.0f ? ((float) acc) * (0.25f / sd) * 4.0f : 0.0f;
+                        }
+                    }
+                }
+            };
+
+            const size_t y_elems = (size_t) N * S * TID;
+            std::vector<float> refb(y_elems), refs(y_elems);
+            oracle(xbdata.data(), 1, TID, refb);   // broadcast: one row per token
+            oracle(xsdata.data(), S, TID, refs);   // one row per slot, per token
+
+            xdna_check_pass((const float *) yb->data, refb, y_elems, missing4, off4, worst4);
+            std::printf("MUL_MAT_ID broadcast src1 [K, 1, T]: elements: %d, unwritten: %zu, outside tolerance: %zu, worst abs err: %.6f\n",
+                        (int) y_elems, missing4, off4, worst4);
+            xdna_check_pass((const float *) ys->data, refs, y_elems, missing5, off5, worst5);
+            std::printf("MUL_MAT_ID per-slot src1 [K, S]: elements: %d, unwritten: %zu, outside tolerance: %zu, worst abs err: %.6f\n",
+                        (int) y_elems, missing5, off5, worst5);
+            ggml_backend_xdna_perf_report();
+
+            ggml_backend_buffer_free(buf_h3);
+            ggml_free(ctx_h3);
+            ggml_backend_buffer_free(buf_w3);
+            ggml_free(ctx_w3);
+        }
+
         ggml_backend_free(backend);
         ggml_backend_buffer_free(buf_w);
         ggml_backend_buffer_free(buf_h);
@@ -462,7 +687,9 @@ int main(int argc, char ** argv) {
     std::printf("--xdna-mode off: no device, no hw_context\n");
 
     if (st != GGML_STATUS_SUCCESS || st2 != GGML_STATUS_SUCCESS || st3 != GGML_STATUS_SUCCESS
-        || missing != 0 || off != 0 || missing2 != 0 || off2 != 0 || missing3 != 0 || off3 != 0) {
+        || st4 != GGML_STATUS_SUCCESS
+        || missing != 0 || off != 0 || missing2 != 0 || off2 != 0 || missing3 != 0 || off3 != 0
+        || missing4 != 0 || off4 != 0 || missing5 != 0 || off5 != 0) {
         std::printf("FAIL: an NPU pass did not produce the node\n");
         return 1;
     }
