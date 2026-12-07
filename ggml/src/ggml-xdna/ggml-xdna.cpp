@@ -28,6 +28,12 @@
 #include <immintrin.h>
 #endif
 
+// clang-cl takes its intrinsics from immintrin.h above: pulling MSVC's intrin.h
+// in there shadows them and fails to compile, so ask for it only of cl
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
+
 // The extents of every kernel in an artifact are compile-time template arguments
 // (super_gml<4096, 0> style), so the geometry set is fixed by the build that made
 // the xclbin / xmlc and cannot be widened at submit time.
@@ -52,6 +58,7 @@
 // scalars are bound once per slot, so the paths below branch on the engine
 #define XDNA_PAGE_SPIN_MS  1000   // ms polling the mapped output page before handing it over
 #define XDNA_READ_ROUNDS      3   // page polls before giving up on a submission
+#define XDNA_SPIN_US          2000 // us of tight spin before the polls fall back to a sleep
 
 // the unified ingestion artifact (ingest_multi): unlike the gemm slots, which
 // read repacked MMUL operands, this core reads one packed feed carrying a packet
@@ -222,6 +229,35 @@ static void xdna_build_uni_w(ggml_backend_xdna_uni_w & e, const ggml_tensor * te
 // windows.h defines min / max macros that would break std::min further down
 #undef min
 #undef max
+#endif
+
+// the readiness polls sleep 1 ms at a time only once their spin window is over,
+// and a 1 ms sleep is only 1 ms wide if the priority clock is asked for that
+// granularity: Windows' default is the 15.6 ms scheduler tick, so an unasked
+// sleep_for(1ms) rounds up to a whole tick. the pair is refcounted by the OS and
+// process wide, so it is issued once per device added and released once per
+// device torn down. the SDK only carries these names in its apiset contract
+// header, which windows.h does not pull in, so they are declared here
+#ifdef _WIN32
+extern "C" DWORD timeBeginPeriod(DWORD uPeriod);
+extern "C" DWORD timeEndPeriod(DWORD uPeriod);
+
+static std::atomic<bool> xdna_timer_1ms{false};
+
+static void xdna_timer_granularity_begin(void) {
+    if (!xdna_timer_1ms.exchange(true)) {
+        timeBeginPeriod(1);
+    }
+}
+
+static void xdna_timer_granularity_end(void) {
+    if (xdna_timer_1ms.exchange(false)) {
+        timeEndPeriod(1);
+    }
+}
+#else
+static void xdna_timer_granularity_begin(void) {}
+static void xdna_timer_granularity_end(void) {}
 #endif
 
 // dynamic loader: the vendor entry points are looked up at launch. this is what
@@ -928,6 +964,30 @@ static bool xdna_stamp_left(const void * p, size_t size) {
     return false;
 }
 
+// both readiness polls below miss on their first look rather than on their first
+// sleep: the output DMA lands some time after the enqueue and the command retires
+// a hair after the DMA, so what the polls wait for is microseconds to low
+// milliseconds - never a whole scheduler tick. sleeping is what turns that wait
+// into a stall: sleep_for(1ms) rounds up to the 15.6 ms Windows tick, which was
+// the bulk of the measured submit/wait. the polls spin on pause inside the first
+// XDNA_SPIN_US of their own clock (pause is one cycle of the decode pipe, so the
+// page scan stays cheap) and only past that window, the slow path of a stalled
+// device, do they hand the thread back to the OS
+static void xdna_pause(void) {
+#if defined(__AVX512F__) || (defined(_MSC_VER) && !defined(__clang__))
+    _mm_pause();
+#endif
+}
+
+static void xdna_spin_or_sleep(const std::chrono::steady_clock::time_point & t0) {
+    if (std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0).count() < XDNA_SPIN_US) {
+        xdna_pause();
+        return;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
 // poll the mapped page an output BO backs until the kernel's output DMA has
 // replaced the stamp. the page is the sysmem the runtime DMAs into, so the stamp
 // going away is the hardware's own readiness signal and no handle is touched:
@@ -955,7 +1015,7 @@ static bool xdna_page_ready(const xdna_bo_rt * bo, size_t off, size_t size, int 
                 std::chrono::steady_clock::now() - t0).count() >= ms) {
             return false;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        xdna_spin_or_sleep(t0);
     }
 }
 
@@ -1134,12 +1194,13 @@ static int xdna_xrt_wait(xdna_run_rt * run, int timeout_ms) {
     // zero-timeout wait the probe verified, never blocking the host
     int state = -1;
     const std::chrono::milliseconds dur(0);
+    const auto t_retire = std::chrono::steady_clock::now();
     for (int round = 0; round < XDNA_READ_ROUNDS; ++round) {
         xdna_guarded("run retire", [&]() { state = f_xrt.run_wait_for(run->handle, dur); });
         if (state == ERT_CMD_STATE_COMPLETED) {
             break;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        xdna_spin_or_sleep(t_retire);
     }
     if (state == ERT_CMD_STATE_COMPLETED && run->budget > 0 && run->used >= run->budget) {
         run->used = 0;
@@ -4541,6 +4602,7 @@ static ggml_backend_dev_t xdna_add_device(const char * artifact) {
     // loader keeps the layers it offloads nowhere in the CPU buffer llama.cpp
     // picked and the NPU reads those same bytes. the rings above are staging,
     // not a place for tensors
+    xdna_timer_granularity_begin();
     xdna_devs.push_back(dev);
     return dev;
 }
@@ -4568,6 +4630,7 @@ static void xdna_free_device(ggml_backend_dev_t dev) {
     }
     // the context is what owes the runtime its hw_context and device back
     xdna_exec_close(ctx->rt);
+    xdna_timer_granularity_end();
     delete ctx;
     delete dev;
 }

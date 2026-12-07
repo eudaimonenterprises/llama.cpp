@@ -48,12 +48,14 @@ else()
 endif()
 
 # the Windows branch reads the device bus from setupapi.dll, so the import lib
-# has to be on the link line
+# has to be on the link line. the readiness polls ask the OS for 1 ms timer
+# granularity, and timeBeginPeriod / timeEndPeriod live in winmm on the GNU-ld
+# branch (MSVC pulls them out of kernel.lib with no link line change)
 if (WIN32)
     if (MSVC)
         target_link_libraries(ggml-xdna PRIVATE setupapi)
     else()
-        target_link_libraries(ggml-xdna PRIVATE -lsetupapi)
+        target_link_libraries(ggml-xdna PRIVATE -lsetupapi -lwinmm)
     endif()
 endif()
 
