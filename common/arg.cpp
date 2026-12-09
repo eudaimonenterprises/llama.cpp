@@ -2740,16 +2740,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_RPC"));
     add_opt(common_arg(
         {"--xdna-mode"}, "MODE",
-        "XDNA NPU co-processor mode: off = claim nothing, accel = inline submissions on the calling thread (default: accel)",
+        string_format("XDNA NPU mode: off = claim nothing, accel = inline submissions on the"
+            " calling thread, device = the NPU is a compute device of its own, listed by"
+            " --list-devices as XDNA and usable with --device, --device-draft, --override-tensor"
+            " and -ngl (default: accel)"),
         [](common_params & params, const std::string & value) {
-            if (value == "off") {
+            /**/ if (value == "off") {
                 // set before the registry is queried, so an off mode never opens an
                 // hw_context at all
                 common_set_xdna_mode(0);
             } else if (value == "accel") {
                 common_set_xdna_mode(1);
+            } else if (value == "device") {
+                common_set_xdna_mode(2);
             } else {
-                throw std::invalid_argument("failed to parse XDNA mode 'off' or 'accel'");
+                throw std::invalid_argument("failed to parse XDNA mode 'off', 'accel' or 'device'");
             }
             GGML_UNUSED(params);
         }

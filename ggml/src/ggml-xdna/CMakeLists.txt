@@ -35,6 +35,10 @@ add_custom_command(
 # NPU runs inline on the calling thread, there is no lane pool to link in
 ggml_add_backend_library(ggml-xdna ggml-xdna.cpp "${XDNA_ARTIFACT_BLOB}")
 
+# the device mode runs the glue of a graph on a CPU backend of its own, so the
+# plugin needs the constructor ggml-cpu exports
+target_link_libraries(ggml-xdna PRIVATE ggml-cpu)
+
 # the target hardware has AVX-512 and VNNI, so enable them unconditionally for the backend
 if (MSVC)
     target_compile_options(ggml-xdna PRIVATE /arch:AVX512)

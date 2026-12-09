@@ -53,7 +53,9 @@ GGML_BACKEND_API void ggml_backend_xdna_set_geom_mode(bool exact_only, float max
 enum ggml_xdna_mode {
     GGML_XDNA_MODE_OFF    = 0,   // claim nothing: no device and no hw_context
     GGML_XDNA_MODE_ACCEL  = 1,   // inline submissions on the calling thread
-    GGML_XDNA_MODE_DEVICE = 2,   // reserved
+    GGML_XDNA_MODE_DEVICE = 2,   // the NPU is a compute device of its own: it
+                                 // hosts its own buffers and the sched offloads
+                                 // to it, so --device XDNA and --ngl work
 };
 GGML_BACKEND_API void ggml_backend_xdna_set_mode(enum ggml_xdna_mode mode);
 // soft min-shape thresholds: a node smaller than any of these stays on the CPU

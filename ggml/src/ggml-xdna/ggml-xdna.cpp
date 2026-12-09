@@ -1,6 +1,7 @@
 ﻿#include "ggml-xdna.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
+#include "ggml-cpu.h"
 #include "ggml-xdna-shim.h"
 #include "ggml-xdna-exec.h"
 
@@ -116,7 +117,18 @@ static struct ggml_xdna_policy {
     int    min_m         = 64;           // soft floors: a node under any of these stays on the CPU
     int    min_n         = 128;
     int    min_k         = 256;
+    bool   min_explicit  = false;        // the floors were set on the command line
 } xdna_policy;
+
+// the floors the plan gate applies. in device mode the NPU hosts its own buffers
+// and serves whatever node it is handed, so an unset floor must not decline a
+// node: the default 64/128/256 exists to keep the inline co-processor from
+// paying its per-command tax on small nodes, which is not what a standalone
+// device is deciding
+static inline int xdna_eff_floor(int floor) {
+    return xdna_policy.mode == GGML_XDNA_MODE_DEVICE && !xdna_policy.min_explicit
+        ? 1 : floor;
+}
 
 // one kernel slot of the artifact plus one submission per ring slot
 struct ggml_backend_xdna_rt_geom {
@@ -147,6 +159,7 @@ struct ggml_backend_xdna_device_context {
     void * rt;                                        // facade context
     std::vector<ggml_backend_xdna_rt_geom> geoms;
     ggml_backend_buffer_type_t buft;
+    ggml_backend_t cpu_backend;                         // the host runner a device-mode graph leans on
     void * bo_in[XDNA_RING_SLOTS];
     void * bo_out[XDNA_RING_SLOTS];
     void * bo_in_u[XDNA_UNI_RING];                    // the universal ring's feed BOs
@@ -3208,7 +3221,7 @@ static bool xdna_make_plan_id(ggml_backend_xdna_device_context * dev, const ggml
     // expert MoE splits a 320-token batch into a handful of rows per expert,
     // while a single-token decode stays gated by min_m
     const int64_t pairs = slots * n_tok;
-    if (pairs < xdna_policy.min_m || n_out < xdna_policy.min_n || K < xdna_policy.min_k) {
+    if (pairs < xdna_eff_floor(xdna_policy.min_m) || n_out < xdna_eff_floor(xdna_policy.min_n) || K < xdna_eff_floor(xdna_policy.min_k)) {
         return false;
     }
 
@@ -3282,7 +3295,7 @@ static bool xdna_make_plan(ggml_backend_xdna_device_context * dev, const ggml_te
         }
         // the soft floors: the inline co-processor still pays a per-command tax,
         // so a node under any floor stays on the CPU track
-        if (n_tok < xdna_policy.min_m || n_out < xdna_policy.min_n || K < xdna_policy.min_k) {
+        if (n_tok < xdna_eff_floor(xdna_policy.min_m) || n_out < xdna_eff_floor(xdna_policy.min_n) || K < xdna_eff_floor(xdna_policy.min_k)) {
             return false;
         }
         plan->geom    = 0;
@@ -4162,128 +4175,212 @@ static void ggml_backend_xdna_synchronize(ggml_backend_t backend) {
     GGML_UNUSED(backend);
 }
 
-static enum ggml_status ggml_backend_xdna_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
-    ggml_backend_xdna_device_context * dev = (ggml_backend_xdna_device_context *) backend->device->context;
-
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
-        ggml_tensor * node = cgraph->nodes[i];
-        if (ggml_is_view(node) || node->op == GGML_OP_NONE) {
-            continue;
+// the host runner a device-mode graph runs its glue on. it is made on first use,
+// once the registry is up, and kept for the life of the device
+static ggml_backend_t xdna_host_runner(ggml_backend_xdna_device_context * dev) {
+    if (!dev->cpu_backend) {
+        dev->cpu_backend = ggml_backend_cpu_init();
+        if (!dev->cpu_backend) {
+            GGML_ABORT("%s: no CPU backend to run the glue of a device-mode graph\n", __func__);
         }
+    }
+    return dev->cpu_backend;
+}
 
-        struct xdna_plan plan;
-        if (!xdna_make_plan(dev, node, &plan)) {
-            GGML_ABORT("%s: no NPU plan for %s (%s)\n", __func__, node->name, ggml_op_desc(node));
+// one planned node through the ring: the plan decides the split, the ring services it
+static enum ggml_status xdna_compute_node(ggml_backend_xdna_device_context * dev, ggml_tensor * node, const struct xdna_plan * plan) {
+    const ggml_backend_xdna_rt_geom & rt = dev->geoms[plan->geom];
+    const struct ggml_xdna_geom & g = rt.g;
+    const int engine  = xdna_engine_of(dev->rt);
+    const int64_t n_tok = node->ne[1];
+
+    // the manifest names the kernel, so the artifact picks the path: an
+    // ingestion slot takes the packet the host formats rather than the
+    // repacked operands and the int32 partials the gemm slots leave behind
+    if (xdna_is_ingest(g)) {
+        if (xdna_run_ingest(dev, node, *plan) != 0) {
+            GGML_ABORT("%s: the ingestion run failed for %s\n", __func__, node->name);
         }
+        return GGML_STATUS_SUCCESS;
+    }
 
-        const ggml_backend_xdna_rt_geom & rt = dev->geoms[plan.geom];
-        const struct ggml_xdna_geom & g = rt.g;
-        const int engine  = xdna_engine_of(dev->rt);
-        const int64_t n_tok = node->ne[1];
-
-        // the manifest names the kernel, so the artifact picks the path: an
-        // ingestion slot takes the packet the host formats rather than the
-        // repacked operands and the int32 partials the gemm slots leave behind
-        if (xdna_is_ingest(g)) {
-            if (xdna_run_ingest(dev, node, plan) != 0) {
-                GGML_ABORT("%s: the ingestion run failed for %s\n", __func__, node->name);
-            }
-            continue;
+    // the universal artifact streams its packet ABI and leaves f32 the core
+    // already scaled, so it runs on the driver's chunk ring rather than the
+    // orchestration layer's ingest bridge
+    if (xdna_is_universal(g)) {
+        const int rc = node->op == GGML_OP_MUL_MAT_ID
+            ? xdna_run_universal_id(dev, node, *plan)
+            : xdna_run_universal(dev, node, *plan);
+        if (rc != 0) {
+            GGML_ABORT("%s: the universal run failed for %s\n", __func__, node->name);
         }
+        return GGML_STATUS_SUCCESS;
+    }
 
-        // the universal artifact streams its packet ABI and leaves f32 the core
-        // already scaled, so it runs on the driver's chunk ring rather than the
-        // orchestration layer's ingest bridge
-        if (xdna_is_universal(g)) {
-            const int rc = node->op == GGML_OP_MUL_MAT_ID
-                ? xdna_run_universal_id(dev, node, plan)
-                : xdna_run_universal(dev, node, plan);
-            if (rc != 0) {
-                GGML_ABORT("%s: the universal run failed for %s\n", __func__, node->name);
-            }
-            continue;
+    if (plan->k_tiles > 1 || plan->n_tiles > 1) {
+        if (xdna_run_tiled(dev, node, *plan) != 0) {
+            GGML_ABORT("%s: tiled run failed for %s\n", __func__, node->name);
         }
+        return GGML_STATUS_SUCCESS;
+    }
 
-        if (plan.k_tiles > 1 || plan.n_tiles > 1) {
-            if (xdna_run_tiled(dev, node, plan) != 0) {
-                GGML_ABORT("%s: tiled run failed for %s\n", __func__, node->name);
-            }
-            continue;
-        }
-
-        void * w_bo[XDNA_RING_SLOTS] = { NULL };
-        ggml_backend_xdna_buffer_context * w_ctx = (ggml_backend_xdna_buffer_context *) node->src[0]->buffer->context;
-        for (const ggml_backend_xdna_packed & e : w_ctx->packed) {
-            if (e.tensor == node->src[0]) {
-                for (int s = 0; s < XDNA_RING_SLOTS; ++s) {
-                    w_bo[s] = e.bo[s] ? e.bo[s] : e.bo[0];
-                }
-                break;
-            }
-        }
-        if (!w_bo[0]) {
-            GGML_ABORT("%s: weights %s have no tile-packed copy\n", __func__, node->src[0]->name);
-        }
-
-        // the ring: retire c-1, then stage chunk c into the slot's own feed and
-        // output and push it. every slot owns a feed and an output, so nothing
-        // stages over a submission in flight and one transport serves both
-        // engines
-        // slot s serves the chunks c with c % XDNA_RING_SLOTS == s: arm each
-        // queue with exactly the submissions it will make, which is what lets
-        // one auto-restart launch cover the whole node when the runtime
-        // services it
-        if (engine == 1) {
+    void * w_bo[XDNA_RING_SLOTS] = { NULL };
+    ggml_backend_xdna_buffer_context * w_ctx = (ggml_backend_xdna_buffer_context *) node->src[0]->buffer->context;
+    for (const ggml_backend_xdna_packed & e : w_ctx->packed) {
+        if (e.tensor == node->src[0]) {
             for (int s = 0; s < XDNA_RING_SLOTS; ++s) {
-                const int64_t served = plan.chunks > s ? (plan.chunks - s + XDNA_RING_SLOTS - 1) / XDNA_RING_SLOTS : 0;
-                xdna_exec_arm(rt.run[s], (int) served);
+                w_bo[s] = e.bo[s] ? e.bo[s] : e.bo[0];
             }
+            break;
         }
+    }
+    if (!w_bo[0]) {
+        GGML_ABORT("%s: weights %s have no tile-packed copy\n", __func__, node->src[0]->name);
+    }
 
-        int slot = 0;
-        for (int64_t c = 0; c < plan.chunks; ++c) {
-            const int64_t c0   = c * plan.chunk;
-            const int64_t rows = xdna_chunk_rows(plan, n_tok, c);
-            void * run = rt.run[slot];
-
-            // with one slot the next chunk stages into the feed and output the
-            // previous submission still reads, so retire it first
-            if (c > 0) {
-                const int      prev = (slot + XDNA_RING_SLOTS - 1) % XDNA_RING_SLOTS;
-                const int64_t  p0   = (c - 1) * plan.chunk;
-                if (xdna_drain(dev, rt.run[prev], dev->bo_out[prev], node, p0,
-                               std::min(plan.chunk, n_tok - p0), g) != 0) {
-                    GGML_ABORT("%s: submission failed for %s\n", __func__, node->name);
-                }
-            }
-
-            if (engine == 1) {
-                xdna_stage_feed(dev, node->src[1], c0, rows, g, w_bo[slot]);
-                if (xdna_exec_submit(run, w_bo[slot], dev->bo_out[slot], NULL) != 0) {
-                    GGML_ABORT("%s: submission failed for %s\n", __func__, node->name);
-                }
-            } else {
-                xdna_stage_acts(dev, node->src[1], c0, rows, plan.chunk, slot);
-                if (xdna_exec_submit(run, w_bo[slot], dev->bo_in[slot], dev->bo_out[slot]) != 0) {
-                    GGML_ABORT("%s: submission failed for %s\n", __func__, node->name);
-                }
-            }
-            dev->submits++;
-            dev->rows += rows;
-            dev->padded_rows += plan.chunk;
-
-            slot = (slot + 1) % XDNA_RING_SLOTS;
-        }
-
-        const int      last = (int) ((plan.chunks - 1) % XDNA_RING_SLOTS);
-        const int64_t  tail = (plan.chunks - 1) * plan.chunk;
-        if (xdna_drain(dev, rt.run[last], dev->bo_out[last], node, tail,
-                       xdna_chunk_rows(plan, n_tok, plan.chunks - 1), g) != 0) {
-            GGML_ABORT("%s: submission failed for %s\n", __func__, node->name);
+    // the ring: retire c-1, then stage chunk c into the slot's own feed and
+    // output and push it. every slot owns a feed and an output, so nothing
+    // stages over a submission in flight and one transport serves both
+    // engines
+    // slot s serves the chunks c with c % XDNA_RING_SLOTS == s: arm each
+    // queue with exactly the submissions it will make, which is what lets
+    // one auto-restart launch cover the whole node when the runtime
+    // services it
+    if (engine == 1) {
+        for (int s = 0; s < XDNA_RING_SLOTS; ++s) {
+            const int64_t served = plan->chunks > s ? (plan->chunks - s + XDNA_RING_SLOTS - 1) / XDNA_RING_SLOTS : 0;
+            xdna_exec_arm(rt.run[s], (int) served);
         }
     }
 
+    int slot = 0;
+    for (int64_t c = 0; c < plan->chunks; ++c) {
+        const int64_t c0   = c * plan->chunk;
+        const int64_t rows = xdna_chunk_rows(*plan, n_tok, c);
+        void * run = rt.run[slot];
+
+        // with one slot the next chunk stages into the feed and output the
+        // previous submission still reads, so retire it first
+        if (c > 0) {
+            const int      prev = (slot + XDNA_RING_SLOTS - 1) % XDNA_RING_SLOTS;
+            const int64_t  p0   = (c - 1) * plan->chunk;
+            if (xdna_drain(dev, rt.run[prev], dev->bo_out[prev], node, p0,
+                           std::min(plan->chunk, n_tok - p0), g) != 0) {
+                GGML_ABORT("%s: submission failed for %s\n", __func__, node->name);
+            }
+        }
+
+        if (engine == 1) {
+            xdna_stage_feed(dev, node->src[1], c0, rows, g, w_bo[slot]);
+            if (xdna_exec_submit(run, w_bo[slot], dev->bo_out[slot], NULL) != 0) {
+                GGML_ABORT("%s: submission failed for %s\n", __func__, node->name);
+            }
+        } else {
+            xdna_stage_acts(dev, node->src[1], c0, rows, plan->chunk, slot);
+            if (xdna_exec_submit(run, w_bo[slot], dev->bo_in[slot], dev->bo_out[slot]) != 0) {
+                GGML_ABORT("%s: submission failed for %s\n", __func__, node->name);
+            }
+        }
+        dev->submits++;
+        dev->rows += rows;
+        dev->padded_rows += plan->chunk;
+
+        slot = (slot + 1) % XDNA_RING_SLOTS;
+    }
+
+    const int      last = (int) ((plan->chunks - 1) % XDNA_RING_SLOTS);
+    const int64_t  tail = (plan->chunks - 1) * plan->chunk;
+    if (xdna_drain(dev, rt.run[last], dev->bo_out[last], node, tail,
+                   xdna_chunk_rows(*plan, n_tok, plan->chunks - 1), g) != 0) {
+        GGML_ABORT("%s: submission failed for %s\n", __func__, node->name);
+    }
+
     return GGML_STATUS_SUCCESS;
+}
+
+// whether the geometry table has a slot for this node, without the caller
+// keeping a plan of its own
+static inline bool xdna_has_plan(ggml_backend_xdna_device_context * dev, const ggml_tensor * node) {
+    if (ggml_is_view(node) || node->op == GGML_OP_NONE) {
+        return false;
+    }
+    struct xdna_plan plan;
+    return xdna_make_plan(dev, node, &plan);
+}
+
+// the same slice ggml_graph_view makes. that one lives in ggml.c and is not
+// exported, so the plugin carries its own
+static struct ggml_cgraph xdna_graph_view(ggml_cgraph * cgraph0, int i0, int i1) {
+    struct ggml_cgraph view = *cgraph0;
+    view.n_nodes   = i1 - i0;
+    view.n_leafs   = 0;
+    view.nodes     = cgraph0->nodes + i0;
+    view.leafs     = NULL;
+    view.grads     = NULL;
+    view.grad_accs = NULL;
+    view.uid       = 0;
+    return view;
+}
+
+static enum ggml_status ggml_backend_xdna_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    ggml_backend_xdna_device_context * dev = (ggml_backend_xdna_device_context *) backend->device->context;
+
+    for (int i = 0; i < cgraph->n_nodes;) {
+        ggml_tensor * node = cgraph->nodes[i];
+
+        struct xdna_plan plan;
+        const bool planned = xdna_make_plan(dev, node, &plan);
+        if (!planned && xdna_policy.mode != GGML_XDNA_MODE_DEVICE) {
+            // the co-processor mode: the sched puts only planned nodes in this
+            // graph, so anything else here is a gate that changed its mind
+            if (!ggml_is_view(node) && node->op != GGML_OP_NONE) {
+                GGML_ABORT("%s: no NPU plan for %s (%s)\n", __func__, node->name, ggml_op_desc(node));
+            }
+            ++i;
+            continue;
+        }
+
+        if (planned) {
+            const enum ggml_status st = xdna_compute_node(dev, node, &plan);
+            if (st != GGML_STATUS_SUCCESS) {
+                return st;
+            }
+            ++i;
+            continue;
+        }
+
+        // the plan gate declined this node: it and the run of nodes behind it
+        // that the gate declines go to the host runner this device carries, so
+        // the graph stays on one device across the glue between two NPU nodes
+        int j = i + 1;   // node i is already known to have no plan
+        while (j < cgraph->n_nodes && !xdna_has_plan(dev, cgraph->nodes[j])) {
+            ++j;
+        }
+
+        ggml_cgraph view = xdna_graph_view(cgraph, i, j);
+
+        ggml_backend_t cpu = xdna_host_runner(dev);
+        const enum ggml_status ec = cpu->iface.graph_compute(cpu, &view);
+        if (ec != GGML_STATUS_SUCCESS) {
+            return ec;
+        }
+
+        i = j;
+    }
+
+    return GGML_STATUS_SUCCESS;
+}
+
+// the ring drains every submission before graph_compute returns, so a recorded
+// event is already in the past and a wait has nothing to hold on
+static void ggml_backend_xdna_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
+    GGML_UNUSED(backend);
+    GGML_UNUSED(event);
+}
+
+static void ggml_backend_xdna_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
+    GGML_UNUSED(backend);
+    GGML_UNUSED(event);
 }
 
 static ggml_backend_i ggml_backend_xdna_interface = {
@@ -4300,8 +4397,8 @@ static ggml_backend_i ggml_backend_xdna_interface = {
     /* .graph_plan_update       = */ NULL,
     /* .graph_plan_compute      = */ NULL,
     /* .graph_compute           = */ ggml_backend_xdna_graph_compute,
-    /* .event_record            = */ NULL,
-    /* .event_wait              = */ NULL,
+    /* .event_record            = */ ggml_backend_xdna_event_record,
+    /* .event_wait              = */ ggml_backend_xdna_event_wait,
     /* .graph_optimize          = */ NULL,
 };
 
@@ -4326,12 +4423,35 @@ static const char * ggml_backend_xdna_device_description(ggml_backend_dev_t dev)
 static void ggml_backend_xdna_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
     const ggml_backend_xdna_device_context * dctx = (const ggml_backend_xdna_device_context *) dev->context;
 
+    // the co-processor mode owns no share of the model: reporting room here would
+    // make llama-model.cpp hand the device a share it cannot serve
+    if (xdna_policy.mode != GGML_XDNA_MODE_DEVICE) {
+        *total = dctx->ring_in_bytes + dctx->ring_out_bytes;
+        *free  = 0;   // already reserved; nothing here to split the model across
+        return;
+    }
+
+    // a device-mode XDNA buffer is host backed, so the room the layer splitter and
+    // --fit may fill is the room the OS has
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{ sizeof(ms) };
+    if (GlobalMemoryStatusEx(&ms)) {
+        *total = (size_t) ms.ullTotalPhys;
+        *free  = (size_t) ms.ullAvailPhys;
+        return;
+    }
+#endif
     *total = dctx->ring_in_bytes + dctx->ring_out_bytes;
-    *free  = 0;   // already reserved; nothing here to split the model across
+    *free  = 0;
 }
 
 static enum ggml_backend_dev_type ggml_backend_xdna_device_get_type(ggml_backend_dev_t dev) {
     GGML_UNUSED(dev);
+    if (xdna_policy.mode == GGML_XDNA_MODE_DEVICE) {
+        // an integrated GPU class device: it hosts its own tensors out of host
+        // memory, which is what the layer splitter and --fit split across
+        return GGML_BACKEND_DEVICE_TYPE_IGPU;
+    }
     // an ACCEL device, like BLAS: the NPU partitions work inside the host's own
     // memory, it does not host a share of the model. claiming GPU type would put
     // it in the layer splitter, whose share it cannot serve
@@ -4347,7 +4467,7 @@ static void ggml_backend_xdna_device_get_props(ggml_backend_dev_t dev, struct gg
         /* .async                 = */ true,
         /* .host_buffer           = */ false,
         /* .buffer_from_host_ptr  = */ false,
-        /* .events                = */ false,
+        /* .events                = */ xdna_policy.mode == GGML_XDNA_MODE_DEVICE,
         /* .mmap_support          = */ false,
     };
 }
@@ -4366,31 +4486,122 @@ static ggml_backend_t ggml_backend_xdna_device_init(ggml_backend_dev_t dev, cons
     };
 }
 
-// the device owns no buffer of its own: it reads and writes the host's memory,
-// the same bytes the CPU track reads. handing out a private buffer type would
-// make the model loader re-lay the tensors that land in it
+// the co-processor mode owns no buffer of its own: it reads and writes the host's
+// memory, the same bytes the CPU track reads. handing out a private buffer type
+// there would make the model loader re-lay the tensors that land in it. in device
+// mode the device is standalone and does host its own tensors, in the BO backed
+// buffer type attached to it
 static ggml_backend_buffer_type_t ggml_backend_xdna_device_get_buffer_type(ggml_backend_dev_t dev) {
-    GGML_UNUSED(dev);
+    ggml_backend_xdna_device_context * dctx = (ggml_backend_xdna_device_context *) dev->context;
+    if (xdna_policy.mode == GGML_XDNA_MODE_DEVICE) {
+        return dctx->buft;
+    }
     return ggml_backend_cpu_buffer_type();
 }
 
-static bool ggml_backend_xdna_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
-    struct xdna_plan plan;
-    return xdna_make_plan((ggml_backend_xdna_device_context *) dev->context, op, &plan);
+// the ops a device-mode graph runs on the host runner this device carries: the
+// glue that sits between two NPU matmuls. taking these here keeps the chain on
+// one device, so the scheduler does not split the graph at every norm and copy
+// and move the tensors across the device boundary. the heavy ops that read the
+// model's own memory (attention, convolutions) stay on the CPU device
+static bool xdna_glue_ok(const ggml_tensor * op) {
+    switch (op->op) {
+        case GGML_OP_DUP:
+        case GGML_OP_CONT:
+        case GGML_OP_CPY:
+        case GGML_OP_SET:
+        case GGML_OP_SET_ROWS:
+        case GGML_OP_GET_ROWS:
+        case GGML_OP_GET_ROWS_BACK:
+        case GGML_OP_ADD:
+        case GGML_OP_ADD_ID:
+        case GGML_OP_ADD1:
+        case GGML_OP_ACC:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+        case GGML_OP_SCALE:
+        case GGML_OP_REPEAT:
+        case GGML_OP_REPEAT_BACK:
+        case GGML_OP_SQR:
+        case GGML_OP_SQRT:
+        case GGML_OP_LOG:
+        case GGML_OP_SUM:
+        case GGML_OP_SUM_ROWS:
+        case GGML_OP_MEAN:
+        case GGML_OP_ARGMAX:
+        case GGML_OP_CLAMP:
+        case GGML_OP_TRI:
+        case GGML_OP_FILL:
+        case GGML_OP_NORM:
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_GROUP_NORM:
+        case GGML_OP_L2_NORM:
+        case GGML_OP_SOFT_MAX:
+        case GGML_OP_ROPE:
+        case GGML_OP_UNARY:
+        case GGML_OP_GLU:
+            return true;
+        default:
+            return false;
+    }
 }
 
-// the device reads host memory in place: any host buffer is in reach, so the
-// sched never copies a tensor to serve a node here
+static bool ggml_backend_xdna_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+    ggml_backend_xdna_device_context * dctx = (ggml_backend_xdna_device_context *) dev->context;
+    struct xdna_plan plan;
+    if (xdna_make_plan(dctx, op, &plan)) {
+        return true;
+    }
+    if (xdna_policy.mode != GGML_XDNA_MODE_DEVICE) {
+        return false;
+    }
+    // the glue a device-mode graph carries: the host runner inside this device
+    // runs it, so claim it only when that runner really can
+    return xdna_glue_ok(op) && ggml_backend_supports_op(xdna_host_runner(dctx), op);
+}
+
+// the device reads host memory in place in the co-processor mode: any host buffer
+// is in reach, so the sched never copies a tensor to serve a node there. in
+// device mode it also serves its own buffer type, which is where its share of
+// the model lives
 static bool ggml_backend_xdna_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
-    GGML_UNUSED(dev);
+    ggml_backend_xdna_device_context * dctx = (ggml_backend_xdna_device_context *) dev->context;
+    if (xdna_policy.mode == GGML_XDNA_MODE_DEVICE && buft == dctx->buft) {
+        return true;
+    }
     return ggml_backend_buft_is_host(buft);
 }
 
 static bool ggml_backend_xdna_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+    ggml_backend_xdna_device_context * dctx = (ggml_backend_xdna_device_context *) dev->context;
+    if (xdna_policy.mode != GGML_XDNA_MODE_DEVICE) {
+        // the NPU partitions work, it must not steal nodes from the CPU path
+        return false;
+    }
+    // only a node the geometry table has a kernel slot for is worth the NPU
+    struct xdna_plan plan;
+    return xdna_make_plan(dctx, op, &plan);
+}
+
+// the ring drains every submission before graph_compute returns, so an event on
+// this device marks a point that is already in the past: recording and waiting
+// cost nothing and never reorder work
+static ggml_backend_event_t ggml_backend_xdna_device_event_new(ggml_backend_dev_t dev) {
+    return new ggml_backend_event{
+        /* .device  = */ dev,
+        /* .context = */ NULL,
+    };
+}
+
+static void ggml_backend_xdna_device_event_free(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     GGML_UNUSED(dev);
-    GGML_UNUSED(op);
-    // the NPU partitions work, it must not steal nodes from the CPU path
-    return false;
+    delete event;
+}
+
+static void ggml_backend_xdna_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+    GGML_UNUSED(dev);
+    GGML_UNUSED(event);
 }
 
 static const struct ggml_backend_device_i ggml_backend_xdna_device_i = {
@@ -4406,9 +4617,9 @@ static const struct ggml_backend_device_i ggml_backend_xdna_device_i = {
     /* .supports_op          = */ ggml_backend_xdna_device_supports_op,
     /* .supports_buft        = */ ggml_backend_xdna_device_supports_buft,
     /* .offload_op           = */ ggml_backend_xdna_device_offload_op,
-    /* .event_new            = */ NULL,
-    /* .event_free           = */ NULL,
-    /* .event_synchronize    = */ NULL,
+    /* .event_new            = */ ggml_backend_xdna_device_event_new,
+    /* .event_free           = */ ggml_backend_xdna_device_event_free,
+    /* .event_synchronize    = */ ggml_backend_xdna_device_event_synchronize,
 };
 
 // ---------------------------------------------------------------------------
@@ -4550,6 +4761,21 @@ static const std::string & xdna_embedded_path() {
     return base;
 }
 
+// what a device-mode device carries that a co-processor one does not: its own
+// buffer type, laying tensors out exactly as the host does inside a host-mapped
+// BO, so the staging paths below read the same bytes they read out of a CPU
+// buffer and a tensor that lands here needs no re-laying
+static void xdna_attach_device_ctx(ggml_backend_xdna_device_context * ctx, ggml_backend_dev_t dev) {
+    if (xdna_policy.mode != GGML_XDNA_MODE_DEVICE) {
+        return;
+    }
+    ctx->buft = new ggml_backend_buffer_type{
+        /* .iface   = */ ggml_backend_xdna_buffer_type_interface,
+        /* .device  = */ dev,
+        /* .context = */ new ggml_backend_xdna_buffer_type_context{ "XDNA" },
+    };
+}
+
 static ggml_backend_dev_t xdna_add_device(const char * artifact) {
     void * rt = xdna_exec_open(artifact);
     if (!rt) {
@@ -4598,10 +4824,13 @@ static ggml_backend_dev_t xdna_add_device(const char * artifact) {
         /* .context = */ ctx,
     };
 
-    // the device keeps no buffer type: it shares the host's memory, so the model
-    // loader keeps the layers it offloads nowhere in the CPU buffer llama.cpp
-    // picked and the NPU reads those same bytes. the rings above are staging,
-    // not a place for tensors
+    // the device keeps no buffer type in the co-processor mode: it shares the
+    // host's memory, so the model loader keeps the layers it offloads nowhere in
+    // the CPU buffer llama.cpp picked and the NPU reads those same bytes. in
+    // device mode the device is standalone and gets its own type, attached here
+    // once the device object the type points at exists
+    xdna_attach_device_ctx(ctx, dev);
+
     xdna_timer_granularity_begin();
     xdna_devs.push_back(dev);
     return dev;
@@ -4627,6 +4856,11 @@ static void xdna_free_device(ggml_backend_dev_t dev) {
     if (ctx->buft) {
         delete (ggml_backend_xdna_buffer_type_context *) ctx->buft->context;
         delete ctx->buft;
+    }
+    if (ctx->cpu_backend) {
+        // the CPU backend frees and deletes itself
+        ggml_backend_free(ctx->cpu_backend);
+        ctx->cpu_backend = NULL;
     }
     // the context is what owes the runtime its hw_context and device back
     xdna_exec_close(ctx->rt);
@@ -4771,6 +5005,7 @@ void ggml_backend_xdna_set_min_shape(int min_m, int min_n, int min_k) {
     xdna_policy.min_m = std::max(1, min_m);
     xdna_policy.min_n = std::max(1, min_n);
     xdna_policy.min_k = std::max(1, min_k);
+    xdna_policy.min_explicit = true;    // the caller asked for these floors
 }
 
 // padded rows make the cost of the static geometry visible: the NPU only wins when
