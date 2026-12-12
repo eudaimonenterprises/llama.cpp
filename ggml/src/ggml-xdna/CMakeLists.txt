@@ -51,16 +51,10 @@ else()
     target_compile_options(ggml-xdna PRIVATE -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512vnni -mfma)
 endif()
 
-# the Windows branch reads the device bus from setupapi.dll, so the import lib
-# has to be on the link line. the readiness polls ask the OS for 1 ms timer
-# granularity, and timeBeginPeriod / timeEndPeriod live in winmm on the GNU-ld
-# branch (MSVC pulls them out of kernel.lib with no link line change)
+# setupapi.lib provides device bus queries; winmm.lib provides
+# timeBeginPeriod / timeEndPeriod on both MSVC and MinGW/Clang.
 if (WIN32)
-    if (MSVC)
-        target_link_libraries(ggml-xdna PRIVATE setupapi)
-    else()
-        target_link_libraries(ggml-xdna PRIVATE -lsetupapi -lwinmm)
-    endif()
+    target_link_libraries(ggml-xdna PRIVATE setupapi winmm)
 endif()
 
 if (GGML_XDNA_RUNTIME STREQUAL "auto")
