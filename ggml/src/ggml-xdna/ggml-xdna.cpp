@@ -4515,7 +4515,6 @@ static bool xdna_glue_ok(const ggml_tensor * op) {
         case GGML_OP_GET_ROWS_BACK:
         case GGML_OP_ADD:
         case GGML_OP_ADD_ID:
-        case GGML_OP_ADD1:
         case GGML_OP_ACC:
         case GGML_OP_SUB:
         case GGML_OP_MUL:
