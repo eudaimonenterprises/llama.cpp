@@ -4486,6 +4486,21 @@ static ggml_backend_t ggml_backend_xdna_device_init(ggml_backend_dev_t dev, cons
     };
 }
 
+// the device's own buffer type, laid out exactly as the host does inside a host-mapped
+// BO, so the staging paths below read the same bytes they read out of a CPU
+// buffer and a tensor that lands here needs no re-laying. apps that load the
+// backends before parsing --xdna-mode create the device under the default mode,
+// so the type is made on demand the first time a device-mode query needs it
+static void xdna_ensure_buft(ggml_backend_xdna_device_context * ctx, ggml_backend_dev_t dev) {
+    if (!ctx->buft) {
+        ctx->buft = new ggml_backend_buffer_type{
+            /* .iface   = */ ggml_backend_xdna_buffer_type_interface,
+            /* .device  = */ dev,
+            /* .context = */ new ggml_backend_xdna_buffer_type_context{ "XDNA" },
+        };
+    }
+}
+
 // the co-processor mode owns no buffer of its own: it reads and writes the host's
 // memory, the same bytes the CPU track reads. handing out a private buffer type
 // there would make the model loader re-lay the tensors that land in it. in device
@@ -4494,6 +4509,7 @@ static ggml_backend_t ggml_backend_xdna_device_init(ggml_backend_dev_t dev, cons
 static ggml_backend_buffer_type_t ggml_backend_xdna_device_get_buffer_type(ggml_backend_dev_t dev) {
     ggml_backend_xdna_device_context * dctx = (ggml_backend_xdna_device_context *) dev->context;
     if (xdna_policy.mode == GGML_XDNA_MODE_DEVICE) {
+        xdna_ensure_buft(dctx, dev);
         return dctx->buft;
     }
     return ggml_backend_cpu_buffer_type();
@@ -4548,6 +4564,11 @@ static bool xdna_glue_ok(const ggml_tensor * op) {
 
 static bool ggml_backend_xdna_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_xdna_device_context * dctx = (ggml_backend_xdna_device_context *) dev->context;
+    if (xdna_policy.mode == GGML_XDNA_MODE_OFF) {
+        // the device stays alive for the registry (it snapshotted the pointer at
+        // load time), but off mode claims nothing: no node runs on it
+        return false;
+    }
     struct xdna_plan plan;
     if (xdna_make_plan(dctx, op, &plan)) {
         return true;
@@ -4871,11 +4892,17 @@ static void xdna_free_device(ggml_backend_dev_t dev) {
 // the exit hook behind xdna_atexit_guard: anything still on the device list
 // never went through ggml_backend_xdna_free, so it still owes the runtime its
 // hw_context and its device. the loop is empty for apps that did free it
+// the exit hook behind xdna_atexit_guard: apps that never went through
+// ggml_backend_xdna_free (llama-cli --list-devices, llama-server on exit) still
+// hold the device here. do NOT release it: the xrt frees fault once the process
+// is at exit (the driver's tables are already gone), and no guard can catch that
+// across the runtime's frames. the partitions are the process's own: the OS
+// reclaims them as it dies, and the next process gets a fresh table, as the
+// back-to-back runs show
 static void ggml_xdna_cleanup(void) {
     for (ggml_backend_dev_t dev : xdna_devs) {
-        GGML_LOG_WARN("%s: the app exited without freeing %s, releasing its partitions\n", __func__,
+        GGML_LOG_WARN("%s: the app exited without freeing %s, its partitions stay pinned\n", __func__,
                       ggml_backend_dev_name(dev));
-        xdna_free_device(dev);
     }
 }
 
@@ -4987,16 +5014,13 @@ void ggml_backend_xdna_set_geom_mode(bool exact_only, float max_pad_waste, int m
 
 void ggml_backend_xdna_set_mode(enum ggml_xdna_mode mode) {
     xdna_policy.mode = mode;
-    if (mode == GGML_XDNA_MODE_OFF) {
-        // the mode is read before the registry is ever queried, so normally no
-        // device exists yet and this loop is empty; free any that beat the flag
-        // by construction. the registry registers this backend itself (it calls
-        // ggml_backend_xdna_reg()), so there is nothing to take out of it here
-        for (ggml_backend_dev_t dev : xdna_devs) {
-            xdna_free_device(dev);
-        }
-        xdna_devs.clear();
-    }
+    // do NOT free the devices here. the registry registers this backend by calling
+    // ggml_backend_xdna_reg() and snapshots the device pointer into its own device
+    // list at that moment, before --xdna-mode is parsed. freeing the device would
+    // leave a dangling pointer there, and the next props / --list-devices / --fit /
+    // scheduler query would fault. the mode is a policy switch the device callbacks
+    // read: in off mode the device stays alive but inert (it claims no op, does no
+    // offload, serves only host buffers), and the exit hook releases its partitions
 }
 
 // the soft floors are clamped at 1: a zero floor would claim every node
