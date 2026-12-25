@@ -4106,6 +4106,13 @@ static size_t ggml_backend_xdna_buffer_type_get_alloc_size(ggml_backend_buffer_t
     return ggml_nbytes(tensor);
 }
 
+// the device-mode buffer is a host-mapped BO: the CPU backend reads/writes it in
+// place, so the sched treats it as host and runs non-NPU ops there without copies
+static bool ggml_backend_xdna_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    return xdna_policy.mode == GGML_XDNA_MODE_DEVICE;
+}
+
 static ggml_backend_buffer_type_i ggml_backend_xdna_buffer_type_interface = {
     /* .get_name         = */ ggml_backend_xdna_buffer_type_name,
     /* .alloc_buffer     = */ ggml_backend_xdna_buffer_type_alloc_buffer,
@@ -4114,7 +4121,7 @@ static ggml_backend_buffer_type_i ggml_backend_xdna_buffer_type_interface = {
     /* .get_max_size     = */ ggml_backend_xdna_buffer_type_get_max_size,
     /* .get_alloc_size   = */ ggml_backend_xdna_buffer_type_get_alloc_size,
     /* .get_alloc_size_n = */ NULL,
-    /* .is_host          = */ NULL,
+    /* .is_host          = */ ggml_backend_xdna_buffer_type_is_host,
 };
 
 // ---------------------------------------------------------------------------
@@ -4522,6 +4529,12 @@ static ggml_backend_buffer_type_t ggml_backend_xdna_device_get_buffer_type(ggml_
 // model's own memory (attention, convolutions) stay on the CPU device
 static bool xdna_glue_ok(const ggml_tensor * op) {
     switch (op->op) {
+        // a device that hands out its own buffer type must claim the weights it
+        // offloaded: they are OP_NONE leaves and OP_VIEW views, pinned in place,
+        // so ggml-backend.cpp:1407 aborts if any backend serving that buffer
+        // declines them. the host runner runs them as no-ops
+        case GGML_OP_NONE:
+        case GGML_OP_VIEW:
         case GGML_OP_DUP:
         case GGML_OP_CONT:
         case GGML_OP_CPY:
@@ -4576,9 +4589,10 @@ static bool ggml_backend_xdna_device_supports_op(ggml_backend_dev_t dev, const g
     if (xdna_policy.mode != GGML_XDNA_MODE_DEVICE) {
         return false;
     }
-    // the glue a device-mode graph carries: the host runner inside this device
-    // runs it, so claim it only when that runner really can
-    return xdna_glue_ok(op) && ggml_backend_supports_op(xdna_host_runner(dctx), op);
+    // device mode claims only the empty ops (the weights and views pinned in its
+    // own buffer); the CPU backend reads that host-mapped buffer in place, so it
+    // runs every other op (norms, rope, attention, kv, small matmuls)
+    return ggml_op_is_empty(op->op);
 }
 
 // the device reads host memory in place in the co-processor mode: any host buffer
