@@ -50,9 +50,9 @@
 #include <utility>
 #include <vector>
 
-static const int K = 64;    // the slot's reduction depth
-static const int N = 32;    // the slot's output width
-static const int T = 128;   // tokens: the policy floor, two chunks of the slot's M
+static const int K = 128;    // the slot's reduction depth
+static const int N = 128;    // the slot's output width
+static const int T = 64;   // tokens: the policy floor, two chunks of the slot's M
 
 // the offline gate: with the mode off the backend must open nothing, and the
 // band requantization the staging feeds the packet must still track a direct
@@ -220,9 +220,12 @@ int main(int argc, char ** argv) {
     // retried, so a process runs one mode, not both in sequence
     const char * artifact = NULL;
     bool         device_mode = false;
+    bool         ones = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--device") == 0) {
             device_mode = true;
+        } else if (std::strcmp(argv[i], "--ones") == 0) {
+            ones = true;
         } else if (argv[i][0] != '-') {
             artifact = argv[i];
         }
@@ -482,7 +485,7 @@ int main(int argc, char ** argv) {
     enum ggml_status st     = GGML_STATUS_FAILED;
     enum ggml_status st2    = GGML_STATUS_FAILED;
     enum ggml_status st3    = GGML_STATUS_FAILED;
-    enum ggml_status st4    = GGML_STATUS_FAILED;
+    enum ggml_status st4    = ones ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
     size_t   missing  = 0;
     size_t   off      = 0;
     double   worst    = 0.0;
@@ -524,7 +527,7 @@ int main(int argc, char ** argv) {
         std::vector<float>   row(K);
         for (int n = 0; n < N; ++n) {
             for (int k = 0; k < K; ++k) {
-                row[k] = (float) ((k + 3 * n) % 13 - 6) / 6.0f;
+                row[k] = ones ? 1.0f : (float) ((k + 3 * n) % 13 - 6) / 6.0f;
             }
             q8->from_float_ref(row.data(), wbytes.data() + (size_t) n * w_row, K);
         }
@@ -556,7 +559,7 @@ int main(int argc, char ** argv) {
 
         std::vector<float> xdata((size_t) K * T);
         for (size_t i = 0; i < xdata.size(); ++i) {
-            xdata[i] = (float) ((int) (i * 37) % 211 - 105) / 105.0f;
+            xdata[i] = ones ? 1.0f : (float) ((int) (i * 37) % 211 - 105) / 105.0f;
         }
         ggml_backend_tensor_set(x, xdata.data(), 0, xdata.size() * sizeof(float));
 
@@ -568,19 +571,64 @@ int main(int argc, char ** argv) {
             }
         }
 
-        // the default floors decline the node: K=64 is under min_k and N=32 is
-        // under min_n, so the sched keeps it on the CPU track
-        if (ggml_backend_dev_supports_op(dev, y)) {
-            std::printf("FAIL: the default floors accepted the 128 x 32 x 64 node\n");
-            return 1;
+        // the floor policy is checked on dedicated sub-floor nodes so the main
+        // node proceeds straight to graph_compute
+        {
+            // K=128 sub-floor node: below min_k=256, declined by the default floors
+            struct ggml_init_params wp{ ggml_tensor_overhead()*2, NULL, true };
+            struct ggml_context * cw = ggml_init(wp);
+            ggml_tensor * w_sub = ggml_new_tensor_2d(cw, GGML_TYPE_Q8_0, 128, N);
+            ggml_backend_buffer_t bw_sub = ggml_backend_alloc_ctx_tensors_from_buft(cw, buft);
+            struct ggml_init_params hp{ ggml_tensor_overhead()*2 + ggml_graph_overhead(), NULL, true };
+            struct ggml_context * ch = ggml_init(hp);
+            ggml_tensor * x_sub = ggml_new_tensor_2d(ch, GGML_TYPE_F32, 128, T);
+            ggml_tensor * y_sub = ggml_mul_mat(ch, w_sub, x_sub);
+            ggml_backend_buffer_t bh_sub = ggml_backend_alloc_ctx_tensors_from_buft(ch, ggml_backend_cpu_buffer_type());
+            if (!bw_sub || !bh_sub) {
+                std::printf("FAIL: the sub-floor node buffers\n");
+                return 1;
+            }
+            if (ggml_backend_dev_supports_op(dev, y_sub)) {
+                std::printf("FAIL: the default floors accepted the K=128 sub-floor node\n");
+                return 1;
+            }
+            std::printf("default floors 64/128/256: the K=128 sub-floor node stays on the CPU\n");
+            ggml_backend_buffer_free(bw_sub);
+            ggml_backend_buffer_free(bh_sub);
+            ggml_free(cw);
+            ggml_free(ch);
         }
-        std::printf("default floors 64/128/256: the 128 x 32 x 64 node stays on the CPU\n");
 
-        // the floors that claim it: the node's own extents
-        ggml_backend_xdna_set_min_shape(1, 32, 64);
-        if (!ggml_backend_dev_supports_op(dev, y)) {
-            std::printf("FAIL: set_min_shape(1, 32, 64) still declined the node\n");
-            return 1;
+        // a geom-compatible node the default min_m=64 declines, then claims once
+        // the floors are lowered: T=32 sits under min_m, set_min_shape lifts it
+        {
+            struct ggml_init_params wp{ ggml_tensor_overhead()*2, NULL, true };
+            struct ggml_context * cw = ggml_init(wp);
+            ggml_tensor * w_c = ggml_new_tensor_2d(cw, GGML_TYPE_Q8_0, K, N);
+            ggml_backend_buffer_t bw_c = ggml_backend_alloc_ctx_tensors_from_buft(cw, buft);
+            struct ggml_init_params hp{ ggml_tensor_overhead()*2 + ggml_graph_overhead(), NULL, true };
+            struct ggml_context * ch = ggml_init(hp);
+            ggml_tensor * x_c = ggml_new_tensor_2d(ch, GGML_TYPE_F32, K, 32);
+            ggml_tensor * y_c = ggml_mul_mat(ch, w_c, x_c);
+            ggml_backend_buffer_t bh_c = ggml_backend_alloc_ctx_tensors_from_buft(ch, ggml_backend_cpu_buffer_type());
+            if (!bw_c || !bh_c) {
+                std::printf("FAIL: the claim node buffers\n");
+                return 1;
+            }
+            if (ggml_backend_dev_supports_op(dev, y_c)) {
+                std::printf("FAIL: the default floors accepted the K=%d T=32 node\n", K);
+                return 1;
+            }
+            ggml_backend_xdna_set_min_shape(1, 32, 64);
+            if (!ggml_backend_dev_supports_op(dev, y_c)) {
+                std::printf("FAIL: set_min_shape(1, 32, 64) still declined the node\n");
+                return 1;
+            }
+            std::printf("set_min_shape(1, 32, 64): the K=%d T=32 node is claimed\n", K);
+            ggml_backend_buffer_free(bw_c);
+            ggml_backend_buffer_free(bh_c);
+            ggml_free(cw);
+            ggml_free(ch);
         }
 
         ggml_backend_t backend = ggml_backend_dev_init(dev, "");
@@ -697,7 +745,7 @@ int main(int argc, char ** argv) {
 
             std::vector<float> x2data(K);
             for (int k = 0; k < K; ++k) {
-                x2data[k] = (float) ((int) (k * 53) % 199 - 99) / 99.0f;
+                x2data[k] = ones ? 1.0f : (float) ((int) (k * 53) % 199 - 99) / 99.0f;
             }
             ggml_backend_tensor_set(x2, x2data.data(), 0, x2data.size() * sizeof(float));
             {
@@ -709,26 +757,39 @@ int main(int argc, char ** argv) {
 
             st3 = ggml_backend_graph_compute(backend, gf2);
 
-            // staging scales the four-token band that carries the single live
-            // row: rows past it stay zero and the max is over the live row only
-            float mx = 0.0f;
-            for (int k = 0; k < K; ++k) {
-                const float v = x2data[k] < 0.0f ? -x2data[k] : x2data[k];
-                if (v > mx) {
-                    mx = v;
+            // the host quantizes activations per KSLICE band (xdna_uni_pack_core),
+            // not over the full K; one global scale yields different truncated codes,
+            // so band the activation scale the same way and cancel each band's
+            // sa*sw through the deferred reciprocal the drain applies
+            const int KSLICE = 64;
+            const int nks = K / KSLICE;
+            std::vector<float> sa2(nks, 0.0f);
+            for (int ks = 0; ks < nks; ++ks) {
+                float mx = 0.0f;
+                for (int k = ks * KSLICE; k < (ks + 1) * KSLICE; ++k) {
+                    const float v = x2data[k] < 0.0f ? -x2data[k] : x2data[k];
+                    if (v > mx) {
+                        mx = v;
+                    }
                 }
+                sa2[ks] = mx > 0.0f ? 127.0f / mx : 0.0f;
             }
-            const float s2 = mx > 0.0f ? 127.0f / mx : 0.0f;
             std::vector<float> ref2(N);
             for (int n = 0; n < N; ++n) {
-                long long acc2 = 0;
-                for (int k = 0; k < K; ++k) {
-                    const float q = x2data[k] * s2;
-                    const int8_t qa2 = (int8_t) (q < -127.0f ? -127.0f : (q > 127.0f ? 127.0f : q));
-                    acc2 += (int) qw[(size_t) n * K + k] * (int) qa2;
+                float acc2 = 0.0f;
+                for (int ks = 0; ks < nks; ++ks) {
+                    long long acc_ks = 0;
+                    for (int k = ks * KSLICE; k < (ks + 1) * KSLICE; ++k) {
+                        const float q = x2data[k] * sa2[ks];
+                        const int8_t qa2 = (int8_t) (q < -127.0f ? -127.0f : (q > 127.0f ? 127.0f : q));
+                        acc_ks += (int) qw[(size_t) n * K + k] * (int) qa2;
+                    }
+                    const float sd = sw[n / 8] * sa2[ks];
+                    if (sd > 0.0f) {
+                        acc2 += (float) acc_ks / sd;
+                    }
                 }
-                const float sd = sw[n / 8] * s2;
-                ref2[n] = sd > 0.0f ? (float) acc2 / sd : 0.0f;
+                ref2[n] = acc2;
             }
             xdna_check_pass((const float *) y2->data, ref2, N, missing3, off3, worst3);
             std::printf("T=1 node (min_m = 1): elements: %d, unwritten: %zu, outside tolerance: %zu, worst abs err: %.6f\n",
@@ -738,13 +799,450 @@ int main(int argc, char ** argv) {
             ggml_free(ctx_h2);
         }
 
+        // the k_tiles = 2 multi-packet check: a node wider than the slot's K
+        // (K = 256 over the geom's K = 128) streams two K packets per column in
+        // one launch, the patched BD word-counts carrying the whole column
+        // group's K. the oracle reduces per KSLICE band and sums, matching the
+        // core's per-packet partials and the host's k-tile fold exactly
+        {
+            const int K2 = 2 * K;   // 256: two k tiles of the geom slot's K
+            struct ggml_init_params wp{ ggml_tensor_overhead()*2, NULL, true };
+            struct ggml_context * cw2 = ggml_init(wp);
+            ggml_tensor * w2 = ggml_new_tensor_2d(cw2, GGML_TYPE_Q8_0, K2, N);
+            ggml_backend_buffer_t bw2 = ggml_backend_alloc_ctx_tensors_from_buft(cw2, buft);
+            if (!bw2) {
+                std::printf("FAIL: the XDNA buffer refused the K=256 weights\n");
+                return 1;
+            }
+            const size_t w_row2 = ggml_row_size(GGML_TYPE_Q8_0, K2);
+            std::vector<uint8_t> w2bytes(w_row2 * N);
+            std::vector<float>   row2(K2);
+            for (int n = 0; n < N; ++n) {
+                for (int k = 0; k < K2; ++k) {
+                    row2[k] = ones ? 1.0f : (float) ((k + 3 * n) % 13 - 6) / 6.0f;
+                }
+                q8->from_float_ref(row2.data(), w2bytes.data() + (size_t) n * w_row2, K2);
+            }
+            ggml_backend_tensor_set(w2, w2bytes.data(), 0, w2bytes.size());
+
+            // weights requantized per 8-output band over the full K, the codes the
+            // core's per-band quantization lands on for this weight pattern
+            std::vector<int8_t> qw2((size_t) K2 * N);
+            std::vector<float>  sw2(N / 8, 0.0f);
+            std::vector<float>  wrow2(K2);
+            for (int b = 0; b < N / 8; ++b) {
+                float mx = 0.0f;
+                for (int t = 0; t < 8; ++t) {
+                    const int n = b * 8 + t;
+                    q8->to_float(w2bytes.data() + (size_t) n * w_row2, wrow2.data(), K2);
+                    for (int k = 0; k < K2; ++k) {
+                        const float v = wrow2[k];
+                        const float a = v < 0.0f ? -v : v;
+                        if (a > mx) {
+                            mx = a;
+                        }
+                    }
+                }
+                const float s = mx > 0.0f ? 127.0f / mx : 0.0f;
+                sw2[b] = s;
+                for (int t = 0; t < 8; ++t) {
+                    const int n = b * 8 + t;
+                    q8->to_float(w2bytes.data() + (size_t) n * w_row2, wrow2.data(), K2);
+                    for (int k = 0; k < K2; ++k) {
+                        const float q = wrow2[k] * s;
+                        qw2[(size_t) n * K2 + k] = (int8_t) (q < -127.0f ? -127.0f : (q > 127.0f ? 127.0f : q));
+                    }
+                }
+            }
+
+            struct ggml_init_params hp{ ggml_tensor_overhead()*2 + ggml_graph_overhead(), NULL, true };
+            struct ggml_context * ch2 = ggml_init(hp);
+            ggml_tensor * xk = ggml_new_tensor_2d(ch2, GGML_TYPE_F32, K2, 1);
+            ggml_tensor * yk = ggml_mul_mat(ch2, w2, xk);
+            ggml_backend_buffer_t bh2 = ggml_backend_alloc_ctx_tensors_from_buft(ch2, ggml_backend_cpu_buffer_type());
+            if (!bh2) {
+                std::printf("FAIL: the host buffer refused the K=256 batch\n");
+                return 1;
+            }
+            struct ggml_cgraph * gfk = ggml_new_graph(ch2);
+            ggml_build_forward_expand(gfk, yk);
+
+            std::vector<float> xkdata(K2);
+            for (int k = 0; k < K2; ++k) {
+                xkdata[k] = ones ? 1.0f : (float) ((int) (k * 53) % 199 - 99) / 99.0f;
+            }
+            ggml_backend_tensor_set(xk, xkdata.data(), 0, xkdata.size() * sizeof(float));
+            {
+                float * ykdata = (float *) yk->data;
+                for (int i = 0; i < N; ++i) {
+                    ykdata[i] = NAN;
+                }
+            }
+
+            if (!ggml_backend_dev_supports_op(dev, yk)) {
+                std::printf("FAIL: the floors declined the K=256 multi-packet node\n");
+                return 1;
+            }
+            const enum ggml_status st_kt2 = ggml_backend_graph_compute(backend, gfk);
+
+            // the oracle reduces per KSLICE band and sums, matching the core's
+            // per-packet partials and the host's k-tile fold
+            const int KSLICE2 = 64;
+            const int nks2 = K2 / KSLICE2;
+            std::vector<float> sak(nks2, 0.0f);
+            for (int ks = 0; ks < nks2; ++ks) {
+                float mx = 0.0f;
+                for (int k = ks * KSLICE2; k < (ks + 1) * KSLICE2; ++k) {
+                    const float v = xkdata[k] < 0.0f ? -xkdata[k] : xkdata[k];
+                    if (v > mx) {
+                        mx = v;
+                    }
+                }
+                sak[ks] = mx > 0.0f ? 127.0f / mx : 0.0f;
+            }
+            std::vector<float> refk(N, 0.0f);
+            for (int n = 0; n < N; ++n) {
+                float acc2 = 0.0f;
+                for (int ks = 0; ks < nks2; ++ks) {
+                    long long acc_ks = 0;
+                    for (int k = ks * KSLICE2; k < (ks + 1) * KSLICE2; ++k) {
+                        const float q = xkdata[k] * sak[ks];
+                        const int8_t qa2 = (int8_t) (q < -127.0f ? -127.0f : (q > 127.0f ? 127.0f : q));
+                        acc_ks += (int) qw2[(size_t) n * K2 + k] * (int) qa2;
+                    }
+                    const float sd = sw2[n / 8] * sak[ks];
+                    if (sd > 0.0f) {
+                        acc2 += (float) acc_ks / sd;
+                    }
+                }
+                refk[n] = acc2;
+            }
+            size_t   missing_kt2 = 0;
+            size_t   off_kt2     = 0;
+            double   worst_kt2   = 0.0;
+            xdna_check_pass((const float *) yk->data, refk, N, missing_kt2, off_kt2, worst_kt2);
+            std::printf("K=%d k_tiles=2 multi-packet (single launch): elements: %d, unwritten: %zu, outside tolerance: %zu, worst abs err: %.6f\n",
+                        K2, N, missing_kt2, off_kt2, worst_kt2);
+            if (st_kt2 != GGML_STATUS_SUCCESS || missing_kt2 != 0 || off_kt2 != 0) {
+                std::printf("FAIL: the K=256 multi-packet node did not produce the node\n");
+                return 1;
+            }
+
+            ggml_backend_buffer_free(bh2);
+            ggml_free(ch2);
+            ggml_backend_buffer_free(bw2);
+            ggml_free(cw2);
+        }
+
+        // the k_groups = 2 check: K = 6144 over the geom's K = 128 is 48 k tiles,
+        // past XDNA_UNI_MAX_KTILES, so the launch splits into two k groups that
+        // re-point the slot's BDs between them. this is the path the real model's
+        // ffn_down takes; the oracle still reduces per KSLICE band and sums
+        {
+            const int K3 = 48 * K;   // 6144: 48 k tiles, two k groups
+            struct ggml_init_params wp{ ggml_tensor_overhead()*2, NULL, true };
+            struct ggml_context * cw3 = ggml_init(wp);
+            ggml_tensor * w3 = ggml_new_tensor_2d(cw3, GGML_TYPE_Q8_0, K3, N);
+            ggml_backend_buffer_t bw3 = ggml_backend_alloc_ctx_tensors_from_buft(cw3, buft);
+            if (!bw3) {
+                std::printf("FAIL: the XDNA buffer refused the K=6144 weights\n");
+                return 1;
+            }
+            const size_t w_row3 = ggml_row_size(GGML_TYPE_Q8_0, K3);
+            std::vector<uint8_t> w3bytes(w_row3 * N);
+            std::vector<float>   row3(K3);
+            for (int n = 0; n < N; ++n) {
+                for (int k = 0; k < K3; ++k) {
+                    row3[k] = ones ? 1.0f : (float) ((k + 3 * n) % 13 - 6) / 6.0f;
+                }
+                q8->from_float_ref(row3.data(), w3bytes.data() + (size_t) n * w_row3, K3);
+            }
+            ggml_backend_tensor_set(w3, w3bytes.data(), 0, w3bytes.size());
+
+            std::vector<int8_t> qw3((size_t) K3 * N);
+            std::vector<float>  sw3(N / 8, 0.0f);
+            std::vector<float>  wrow3(K3);
+            for (int b = 0; b < N / 8; ++b) {
+                float mx = 0.0f;
+                for (int t = 0; t < 8; ++t) {
+                    const int n = b * 8 + t;
+                    q8->to_float(w3bytes.data() + (size_t) n * w_row3, wrow3.data(), K3);
+                    for (int k = 0; k < K3; ++k) {
+                        const float v = wrow3[k];
+                        const float a = v < 0.0f ? -v : v;
+                        if (a > mx) {
+                            mx = a;
+                        }
+                    }
+                }
+                const float s = mx > 0.0f ? 127.0f / mx : 0.0f;
+                sw3[b] = s;
+                for (int t = 0; t < 8; ++t) {
+                    const int n = b * 8 + t;
+                    q8->to_float(w3bytes.data() + (size_t) n * w_row3, wrow3.data(), K3);
+                    for (int k = 0; k < K3; ++k) {
+                        const float q = wrow3[k] * s;
+                        qw3[(size_t) n * K3 + k] = (int8_t) (q < -127.0f ? -127.0f : (q > 127.0f ? 127.0f : q));
+                    }
+                }
+            }
+
+            struct ggml_init_params hp{ ggml_tensor_overhead()*2 + ggml_graph_overhead(), NULL, true };
+            struct ggml_context * ch3 = ggml_init(hp);
+            ggml_tensor * xk3 = ggml_new_tensor_2d(ch3, GGML_TYPE_F32, K3, 1);
+            ggml_tensor * yk3 = ggml_mul_mat(ch3, w3, xk3);
+            ggml_backend_buffer_t bh3 = ggml_backend_alloc_ctx_tensors_from_buft(ch3, ggml_backend_cpu_buffer_type());
+            if (!bh3) {
+                std::printf("FAIL: the host buffer refused the K=6144 batch\n");
+                return 1;
+            }
+            struct ggml_cgraph * gfk3 = ggml_new_graph(ch3);
+            ggml_build_forward_expand(gfk3, yk3);
+
+            std::vector<float> xk3data(K3);
+            for (int k = 0; k < K3; ++k) {
+                xk3data[k] = ones ? 1.0f : (float) ((int) (k * 53) % 199 - 99) / 99.0f;
+            }
+            ggml_backend_tensor_set(xk3, xk3data.data(), 0, xk3data.size() * sizeof(float));
+            {
+                float * yk3data = (float *) yk3->data;
+                for (int i = 0; i < N; ++i) {
+                    yk3data[i] = NAN;
+                }
+            }
+
+            if (!ggml_backend_dev_supports_op(dev, yk3)) {
+                std::printf("FAIL: the floors declined the K=6144 k_groups=2 node\n");
+                return 1;
+            }
+            const enum ggml_status st_kt3 = ggml_backend_graph_compute(backend, gfk3);
+
+            const int KSLICE3 = 64;
+            const int nks3 = K3 / KSLICE3;
+            std::vector<float> sak3(nks3, 0.0f);
+            for (int ks = 0; ks < nks3; ++ks) {
+                float mx = 0.0f;
+                for (int k = ks * KSLICE3; k < (ks + 1) * KSLICE3; ++k) {
+                    const float v = xk3data[k] < 0.0f ? -xk3data[k] : xk3data[k];
+                    if (v > mx) {
+                        mx = v;
+                    }
+                }
+                sak3[ks] = mx > 0.0f ? 127.0f / mx : 0.0f;
+            }
+            std::vector<float> refk3(N, 0.0f);
+            for (int n = 0; n < N; ++n) {
+                float acc3 = 0.0f;
+                for (int ks = 0; ks < nks3; ++ks) {
+                    long long acc_ks = 0;
+                    for (int k = ks * KSLICE3; k < (ks + 1) * KSLICE3; ++k) {
+                        const float q = xk3data[k] * sak3[ks];
+                        const int8_t qa3 = (int8_t) (q < -127.0f ? -127.0f : (q > 127.0f ? 127.0f : q));
+                        acc_ks += (int) qw3[(size_t) n * K3 + k] * (int) qa3;
+                    }
+                    const float sd = sw3[n / 8] * sak3[ks];
+                    if (sd > 0.0f) {
+                        acc3 += (float) acc_ks / sd;
+                    }
+                }
+                refk3[n] = acc3;
+            }
+            size_t   missing_kt3 = 0;
+            size_t   off_kt3     = 0;
+            double   worst_kt3   = 0.0;
+            xdna_check_pass((const float *) yk3->data, refk3, N, missing_kt3, off_kt3, worst_kt3);
+            std::printf("K=%d k_tiles=48 k_groups=2 (single launch per group): elements: %d, unwritten: %zu, outside tolerance: %zu, worst abs err: %.6f\n",
+                        K3, N, missing_kt3, off_kt3, worst_kt3);
+            if (st_kt3 != GGML_STATUS_SUCCESS || missing_kt3 != 0 || off_kt3 != 0) {
+                std::printf("FAIL: the K=6144 k_groups=2 node did not produce the node\n");
+                return 1;
+            }
+
+            ggml_backend_buffer_free(bh3);
+            ggml_free(ch3);
+            ggml_backend_buffer_free(bw3);
+            ggml_free(cw3);
+        }
+
+        // the multi-node k_tiles switching stress: a real model runs dozens of
+        // nodes back to back on the one slot, so the instruction stream is
+        // re-pointed between nodes and between k groups while the chunk count
+        // changes from node to node. this walks the switching sequence a
+        // prefill produces - 16 -> 48 (groups 32+16) -> 32 -> 48 -> 16 with
+        // chunk counts 2, 2, 1, 3, 1 - and checks each node against the band
+        // structure the host packing actually uses: activation scales per
+        // (4-token band, KSLICE band), weight scales per 8-output band
+        {
+            struct stress_node { int Ks; int Ts; int Ns; const char * tag; };
+            const stress_node snodes[] = {
+                { 16 * K, 128, N, "k_tiles=16 chunks=2" },
+                { 48 * K, 128, N, "k_tiles=48 k_groups=2 chunks=2" },
+                { 32 * K,  64, N, "k_tiles=32 chunks=1" },
+                { 48 * K, 192, N, "k_tiles=48 k_groups=2 chunks=3" },
+                { 16 * K,  64, N, "k_tiles=16 chunks=1" },
+                { 16 * K, 128, 512, "N=512 chunks=2 ng-fold" },
+                { 32 * K, 128, 2048, "fold_m=1024 deep" },
+            };
+            for (const stress_node & sn : snodes) {
+                const int Ks = sn.Ks;
+                const int Ts = sn.Ts;
+                const int Ns = sn.Ns;
+
+                struct ggml_init_params wp{ ggml_tensor_overhead()*2, NULL, true };
+                struct ggml_context * cws = ggml_init(wp);
+                ggml_tensor * ws = ggml_new_tensor_2d(cws, GGML_TYPE_Q8_0, Ks, Ns);
+                ggml_backend_buffer_t bws = ggml_backend_alloc_ctx_tensors_from_buft(cws, buft);
+                if (!bws) {
+                    std::printf("FAIL: the XDNA buffer refused the stress weights K=%d\n", Ks);
+                    return 1;
+                }
+                const size_t w_row_s = ggml_row_size(GGML_TYPE_Q8_0, Ks);
+                std::vector<uint8_t> wbytes_s(w_row_s * Ns);
+                std::vector<float>   row_s(Ks);
+                for (int n = 0; n < Ns; ++n) {
+                    for (int k = 0; k < Ks; ++k) {
+                        row_s[k] = ones ? 1.0f : (float) ((k + 3 * n) % 13 - 6) / 6.0f;
+                    }
+                    q8->from_float_ref(row_s.data(), wbytes_s.data() + (size_t) n * w_row_s, Ks);
+                }
+                ggml_backend_tensor_set(ws, wbytes_s.data(), 0, wbytes_s.size());
+
+                struct ggml_init_params hp{ ggml_tensor_overhead()*2 + ggml_graph_overhead(), NULL, true };
+                struct ggml_context * chs = ggml_init(hp);
+                ggml_tensor * xs = ggml_new_tensor_2d(chs, GGML_TYPE_F32, Ks, Ts);
+                ggml_tensor * ys = ggml_mul_mat(chs, ws, xs);
+                ggml_backend_buffer_t bhs = ggml_backend_alloc_ctx_tensors_from_buft(chs, ggml_backend_cpu_buffer_type());
+                if (!bhs) {
+                    std::printf("FAIL: the host buffer refused the stress batch K=%d T=%d\n", Ks, Ts);
+                    return 1;
+                }
+                struct ggml_cgraph * gfs = ggml_new_graph(chs);
+                ggml_build_forward_expand(gfs, ys);
+
+                std::vector<float> xsdata((size_t) Ks * Ts);
+                for (int m = 0; m < Ts; ++m) {
+                    for (int k = 0; k < Ks; ++k) {
+                        xsdata[(size_t) m * Ks + k] = ones ? 1.0f
+                            : (float) ((int) (k * 53 + m * 29) % 199 - 99) / 99.0f;
+                    }
+                }
+                ggml_backend_tensor_set(xs, xsdata.data(), 0, xsdata.size() * sizeof(float));
+                {
+                    float * ysdata = (float *) ys->data;
+                    for (int i = 0; i < Ns * Ts; ++i) {
+                        ysdata[i] = NAN;
+                    }
+                }
+
+                if (!ggml_backend_dev_supports_op(dev, ys)) {
+                    std::printf("FAIL: the floors declined the stress node K=%d T=%d\n", Ks, Ts);
+                    return 1;
+                }
+                const enum ggml_status st_s = ggml_backend_graph_compute(backend, gfs);
+
+                // weight codes and scales per 8-output band over the full K
+                std::vector<int8_t> qws((size_t) Ks * Ns);
+                std::vector<float>  sws(Ns / 8, 0.0f);
+                std::vector<float>  wrow_s(Ks);
+                for (int b = 0; b < Ns / 8; ++b) {
+                    float mx = 0.0f;
+                    for (int t = 0; t < 8; ++t) {
+                        const int n = b * 8 + t;
+                        q8->to_float(wbytes_s.data() + (size_t) n * w_row_s, wrow_s.data(), Ks);
+                        for (int k = 0; k < Ks; ++k) {
+                            const float v = wrow_s[k];
+                            const float a = v < 0.0f ? -v : v;
+                            if (a > mx) {
+                                mx = a;
+                            }
+                        }
+                    }
+                    const float s = mx > 0.0f ? 127.0f / mx : 0.0f;
+                    sws[b] = s;
+                    for (int t = 0; t < 8; ++t) {
+                        const int n = b * 8 + t;
+                        q8->to_float(wbytes_s.data() + (size_t) n * w_row_s, wrow_s.data(), Ks);
+                        for (int k = 0; k < Ks; ++k) {
+                            const float q = wrow_s[k] * s;
+                            qws[(size_t) n * Ks + k] = (int8_t) (q < -127.0f ? -127.0f : (q > 127.0f ? 127.0f : q));
+                        }
+                    }
+                }
+
+                // activation codes and scales per (4-token band, KSLICE band),
+                // the bands xdna_uni_pack_core quantizes on
+                const int KSLICE_s = 64;
+                const int nks_s = Ks / KSLICE_s;
+                const int ntb_s = Ts / 4;
+                std::vector<float>  sas((size_t) ntb_s * nks_s, 0.0f);
+                std::vector<int8_t> qas((size_t) Ks * Ts);
+                for (int b = 0; b < ntb_s; ++b) {
+                    for (int ks = 0; ks < nks_s; ++ks) {
+                        float mx = 0.0f;
+                        for (int r = 0; r < 4; ++r) {
+                            const int m = b * 4 + r;
+                            for (int k = ks * KSLICE_s; k < (ks + 1) * KSLICE_s; ++k) {
+                                const float v = xsdata[(size_t) m * Ks + k];
+                                const float a = v < 0.0f ? -v : v;
+                                if (a > mx) {
+                                    mx = a;
+                                }
+                            }
+                        }
+                        sas[(size_t) b * nks_s + ks] = mx > 0.0f ? 127.0f / mx : 0.0f;
+                    }
+                }
+                for (int m = 0; m < Ts; ++m) {
+                    for (int k = 0; k < Ks; ++k) {
+                        const float s = sas[(size_t) (m / 4) * nks_s + k / KSLICE_s];
+                        const float q = xsdata[(size_t) m * Ks + k] * s;
+                        qas[(size_t) m * Ks + k] = (int8_t) (q < -127.0f ? -127.0f : (q > 127.0f ? 127.0f : q));
+                    }
+                }
+
+                std::vector<float> refs((size_t) Ns * Ts, 0.0f);
+                for (int m = 0; m < Ts; ++m) {
+                    for (int n = 0; n < Ns; ++n) {
+                        float acc_s = 0.0f;
+                        for (int ks = 0; ks < nks_s; ++ks) {
+                            long long acc_ks = 0;
+                            for (int k = ks * KSLICE_s; k < (ks + 1) * KSLICE_s; ++k) {
+                                acc_ks += (int) qws[(size_t) n * Ks + k] * (int) qas[(size_t) m * Ks + k];
+                            }
+                            const float sd = sws[n / 8] * sas[(size_t) (m / 4) * nks_s + ks];
+                            if (sd > 0.0f) {
+                                acc_s += (float) acc_ks / sd;
+                            }
+                        }
+                        refs[(size_t) n + (size_t) m * Ns] = acc_s;
+                    }
+                }
+                size_t   missing_s = 0;
+                size_t   off_s     = 0;
+                double   worst_s   = 0.0;
+                xdna_check_pass((const float *) ys->data, refs, (size_t) Ns * Ts, missing_s, off_s, worst_s);
+                std::printf("stress node %s (K=%d T=%d N=%d): elements: %d, unwritten: %zu, outside tolerance: %zu, worst abs err: %.6f\n",
+                            sn.tag, Ks, Ts, Ns, Ns * Ts, missing_s, off_s, worst_s);
+                if (st_s != GGML_STATUS_SUCCESS || missing_s != 0 || off_s != 0) {
+                    std::printf("FAIL: the stress node K=%d T=%d did not produce the node\n", Ks, Ts);
+                    return 1;
+                }
+
+                ggml_backend_buffer_free(bhs);
+                ggml_free(chs);
+                ggml_backend_buffer_free(bws);
+                ggml_free(cws);
+            }
+            std::printf("OK: the multi-node k_tiles switching stress held\n");
+        }
+
         // MUL_MAT_ID: stacked expert weights [K, N, n_experts] on a host
         // buffer, ids [n_expert_used, n_tokens] on a host buffer, and both
         // activation layouts the MoE experts use: gate / up experts broadcast
         // one row per token (src1 [K, 1, T]), down experts carry one row per
         // slot and per token (src1 [K, S, T]). the token count is unaligned
         // and every expert receives several routed pairs
-        {
+        if (!ones) {
             const int E = 4;      // stacked experts
             const int S = 2;      // routed experts per token
             const int TID = 7;    // unaligned token count

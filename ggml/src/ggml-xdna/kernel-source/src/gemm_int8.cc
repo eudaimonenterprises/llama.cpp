@@ -12,7 +12,8 @@
 // Loop tiling follows the GAMA single-AIE layout: the MMUL micro-op is the
 // AIE2 mm128 4x8x8 int8 block, and each pass over the tile grid does a 2x2
 // expansion of MMULs (four accumulators) so the vector register file holds
-// four partial Y blocks instead of one.
+// four partial Y blocks instead of one. Each A tile is reused across the two
+// N tiles of its pair, so one X load feeds two MMULs per row block.
 //
 // The shim DMA delivers the pre-tiled form the MMUL blocks consume; the DDR
 // side is plain row-major, so the host only has to quantize, never repack.
@@ -99,7 +100,7 @@ static inline void gemm_int8_blocked(const int8_t *__restrict pW,
       int32_t *__restrict pY11 = pY10 + MMUL::size_C;
 
       // Owned accumulators: a default-constructed mmul qualifies as zero for
-      // its first mac(), so no separate zeroing pass is needed here.
+      // its first mac(), so no separate zeroing pass is needed here
       MMUL Y00;
       MMUL Y01;
       MMUL Y10;

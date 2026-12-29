@@ -2775,7 +2775,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("XDNA NPU mode: off = claim nothing, accel = inline submissions on the"
             " calling thread, device = the NPU is a compute device of its own, listed by"
             " --list-devices as XDNA and usable with --device, --device-draft, --override-tensor"
-            " and -ngl (default: accel)"),
+            " and -ngl (default: device)"),
         [](common_params & params, const std::string & value) {
             /**/ if (value == "off") {
                 // set before the registry is queried, so an off mode never opens an
