@@ -73,8 +73,8 @@
 #ifdef GGML_USE_RPC
 #include "ggml-rpc.h"
 #endif
-#ifdef GGML_USE_XDNA
-#include "ggml-xdna.h"
+#ifdef GGML_USE_XDNAWIN
+#include "ggml-xdnawin.h"
 #endif
 
 #ifdef GGML_USE_VIRTGPU_FRONTEND
@@ -172,8 +172,8 @@ struct ggml_backend_registry {
 #ifdef GGML_USE_RPC
         register_backend(ggml_backend_rpc_reg());
 #endif
-#ifdef GGML_USE_XDNA
-        register_backend(ggml_backend_xdna_reg());
+#ifdef GGML_USE_XDNAWIN
+        register_backend(ggml_backend_xdnawin_reg());
 #endif
 #ifdef GGML_USE_OPENVINO
         register_backend(ggml_backend_openvino_reg());

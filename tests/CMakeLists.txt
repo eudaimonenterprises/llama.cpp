@@ -389,8 +389,8 @@ llama_build(test-backend-allreduce.cpp LINK ggml)
 
 # live NPU geometry check: needs an AI-attached machine, so it is built but not
 # registered as a CI test
-if (GGML_XDNA)
-    llama_build(test-xdna-live.cpp LINK ggml)
+if (GGML_XDNAWIN)
+    llama_build(test-xdnawin-live.cpp LINK ggml ggml-xdnawin)
 endif()
 
 # MoE cache internal ops and compute buffer borrowing

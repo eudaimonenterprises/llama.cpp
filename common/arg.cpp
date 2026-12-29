@@ -13,8 +13,8 @@
 #include "speculative.h"
 #include "preset.h"
 
-#ifdef GGML_USE_XDNA
-#include "ggml-xdna.h"
+#ifdef GGML_USE_XDNAWIN
+#include "ggml-xdnawin.h"
 #endif
 
 #include <algorithm>
@@ -1223,40 +1223,40 @@ static int xdna_min_n = 128;
 static int xdna_min_k = 256;
 
 static void common_set_xdna_mode(int mode) {
-#ifdef GGML_USE_XDNA
-    ggml_backend_xdna_set_mode((enum ggml_xdna_mode) mode);
+#ifdef GGML_USE_XDNAWIN
+    ggml_backend_xdnawin_set_mode((enum ggml_xdnawin_mode) mode);
 #else
     ggml_backend_load_all();
-    ggml_backend_reg_t xdna_reg = ggml_backend_reg_by_name("XDNA");
+    ggml_backend_reg_t xdna_reg = ggml_backend_reg_by_name("XDNAWIN");
     if (!xdna_reg) {
         throw std::invalid_argument("XDNA backend is not available in this build");
     }
-    typedef void (*ggml_backend_xdna_set_mode_t)(int mode);
-    ggml_backend_xdna_set_mode_t ggml_backend_xdna_set_mode_fn =
-        (ggml_backend_xdna_set_mode_t) ggml_backend_reg_get_proc_address(xdna_reg, "ggml_backend_xdna_set_mode");
-    if (!ggml_backend_xdna_set_mode_fn) {
+    typedef void (*ggml_backend_xdnawin_set_mode_t)(int mode);
+    ggml_backend_xdnawin_set_mode_t ggml_backend_xdnawin_set_mode_fn =
+        (ggml_backend_xdnawin_set_mode_t) ggml_backend_reg_get_proc_address(xdna_reg, "ggml_backend_xdnawin_set_mode");
+    if (!ggml_backend_xdnawin_set_mode_fn) {
         throw std::invalid_argument("failed to find XDNA set mode function");
     }
-    ggml_backend_xdna_set_mode_fn(mode);
+    ggml_backend_xdnawin_set_mode_fn(mode);
 #endif
 }
 
 static void common_set_xdna_min_shape(int min_m, int min_n, int min_k) {
-#ifdef GGML_USE_XDNA
-    ggml_backend_xdna_set_min_shape(min_m, min_n, min_k);
+#ifdef GGML_USE_XDNAWIN
+    ggml_backend_xdnawin_set_min_shape(min_m, min_n, min_k);
 #else
     ggml_backend_load_all();
-    ggml_backend_reg_t xdna_reg = ggml_backend_reg_by_name("XDNA");
+    ggml_backend_reg_t xdna_reg = ggml_backend_reg_by_name("XDNAWIN");
     if (!xdna_reg) {
         throw std::invalid_argument("XDNA backend is not available in this build");
     }
-    typedef void (*ggml_backend_xdna_set_min_shape_t)(int, int, int);
-    ggml_backend_xdna_set_min_shape_t ggml_backend_xdna_set_min_shape_fn =
-        (ggml_backend_xdna_set_min_shape_t) ggml_backend_reg_get_proc_address(xdna_reg, "ggml_backend_xdna_set_min_shape");
-    if (!ggml_backend_xdna_set_min_shape_fn) {
+    typedef void (*ggml_backend_xdnawin_set_min_shape_t)(int, int, int);
+    ggml_backend_xdnawin_set_min_shape_t ggml_backend_xdnawin_set_min_shape_fn =
+        (ggml_backend_xdnawin_set_min_shape_t) ggml_backend_reg_get_proc_address(xdna_reg, "ggml_backend_xdnawin_set_min_shape");
+    if (!ggml_backend_xdnawin_set_min_shape_fn) {
         throw std::invalid_argument("failed to find XDNA set min shape function");
     }
-    ggml_backend_xdna_set_min_shape_fn(min_m, min_n, min_k);
+    ggml_backend_xdnawin_set_min_shape_fn(min_m, min_n, min_k);
 #endif
 }
 

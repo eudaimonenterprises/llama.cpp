@@ -1,9 +1,9 @@
-﻿#include "ggml-xdna.h"
+#include "ggml-xdnawin.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
-#include "ggml-xdna-shim.h"
-#include "ggml-xdna-exec.h"
+#include "ggml-xdnawin-shim.h"
+#include "ggml-xdnawin-exec.h"
 
 #include <algorithm>
 #include <atomic>
@@ -147,7 +147,7 @@ static void xdna_trace(const char * fmt, ...) {
     std::fflush(stderr);
 }
 
-static ggml_guid_t ggml_backend_xdna_guid() {
+static ggml_guid_t ggml_backend_xdnawin_guid() {
     static ggml_guid guid = { 0x6a, 0x11, 0x9d, 0x53, 0x40, 0x7c, 0x0e, 0x29, 0xb5, 0x48, 0x61, 0x8f, 0xc3, 0x27, 0x9a, 0xe4 };
     return &guid;
 }
@@ -158,7 +158,7 @@ static struct ggml_xdna_policy {
     bool   exact_only    = false;        // reject plans that pad rows
     double max_pad_waste = XDNA_MAX_PAD_WASTE;
     int    min_tokens    = XDNA_MIN_TOKENS;
-    ggml_xdna_mode mode  = GGML_XDNA_MODE_DEVICE;
+    ggml_xdnawin_mode mode  = GGML_XDNAWIN_MODE_DEVICE;
     int    min_m         = 64;           // soft floors: a node under any of these stays on the CPU
     int    min_n         = 128;
     int    min_k         = 256;
@@ -171,13 +171,13 @@ static struct ggml_xdna_policy {
 // paying its per-command tax on small nodes, which is not what a standalone
 // device is deciding
 static inline int xdna_eff_floor(int floor) {
-    return xdna_policy.mode == GGML_XDNA_MODE_DEVICE && !xdna_policy.min_explicit
+    return xdna_policy.mode == GGML_XDNAWIN_MODE_DEVICE && !xdna_policy.min_explicit
         ? 1 : floor;
 }
 
 // one kernel slot of the artifact plus one submission per ring slot
-struct ggml_backend_xdna_rt_geom {
-    struct ggml_xdna_geom g;
+struct ggml_backend_xdnawin_rt_geom {
+    struct ggml_xdnawin_geom g;
     void * run[XDNA_RING_SLOTS];
 };
 
@@ -186,7 +186,7 @@ struct ggml_backend_xdna_rt_geom {
 // scales. the entry hangs off the device rather than off a buffer, because the
 // weights are the host's: llama.cpp keeps the layers it does not offload in CPU
 // memory and staging must read that memory without moving or re-laying it out
-struct ggml_backend_xdna_uni_w {
+struct ggml_backend_xdnawin_uni_w {
     const ggml_tensor * tensor;
     int64_t expert;                   // stacked MUL_MAT_ID slice packed, 0 for a MUL_MAT tensor
     int ntiles;                       // output tiles of the slot's N
@@ -197,12 +197,12 @@ struct ggml_backend_xdna_uni_w {
     std::vector<float>  scales;       // ktiles*ntiles*nb band scales
 };
 
-struct ggml_backend_xdna_device_context {
+struct ggml_backend_xdnawin_device_context {
     std::string name;
     std::string description;
     std::string artifact;
     void * rt;                                        // facade context
-    std::vector<ggml_backend_xdna_rt_geom> geoms;
+    std::vector<ggml_backend_xdnawin_rt_geom> geoms;
     ggml_backend_buffer_type_t buft;
     ggml_backend_t cpu_backend;                         // the host runner a device-mode graph leans on
     void * bo_in[XDNA_RING_SLOTS];
@@ -224,33 +224,33 @@ struct ggml_backend_xdna_device_context {
     uint64_t perf_d2h_us;                             // d2h phase: bo_sync FROM_DEVICE (+ stamp retry)
     uint64_t perf_drain_us;                           // output unpack and accumulate walk
     uint64_t perf_sidecar_us;                         // repacked weight sidecar encode
-    std::deque<ggml_backend_xdna_uni_w> uni;          // repacked weight sidecars
+    std::deque<ggml_backend_xdnawin_uni_w> uni;          // repacked weight sidecars
     std::mutex uni_mtx;                               // a lane can reach staging while another builds
 };
 
 // tile-packed copy of a weight tensor, kept next to the raw bytes the buffer holds
-struct ggml_backend_xdna_packed {
+struct ggml_backend_xdnawin_packed {
     const ggml_tensor * tensor;
     void * bo[XDNA_RING_SLOTS];   // engine 1 writes the acts into the feed, so
                                   // every ring slot owns a copy of it; engine 2's
                                   // feed is read only and keeps one (bo[1] NULL)
 };
 
-struct ggml_backend_xdna_buffer_context {
+struct ggml_backend_xdnawin_buffer_context {
     void * rt;
     void * bo;
     void * base;                                      // host view of bo
-    std::vector<ggml_backend_xdna_packed> packed;
-    ggml_backend_xdna_device_context * dev;           // the kernel slots that read packed
+    std::vector<ggml_backend_xdnawin_packed> packed;
+    ggml_backend_xdnawin_device_context * dev;           // the kernel slots that read packed
 };
 
-struct ggml_backend_xdna_buffer_type_context {
+struct ggml_backend_xdnawin_buffer_type_context {
     std::string name;
 };
 
-struct ggml_backend_xdna_context {
+struct ggml_backend_xdnawin_context {
     std::string name;
-    ggml_backend_xdna_device_context * dev;
+    ggml_backend_xdnawin_device_context * dev;
 };
 
 // the split of one node into submissions, shared by the gate and the compute path
@@ -270,9 +270,9 @@ static inline int64_t xdna_chunk_rows(const struct xdna_plan & plan, int64_t n_t
 }
 
 static bool ggml_backend_buffer_is_xdna(ggml_backend_buffer_t buffer);
-static bool xdna_make_plan(ggml_backend_xdna_device_context * dev, const ggml_tensor * node, struct xdna_plan * plan);
-static void xdna_build_uni_w(ggml_backend_xdna_uni_w & e, const ggml_tensor * tensor,
-                             const void * data, const struct ggml_xdna_geom & g);
+static bool xdna_make_plan(ggml_backend_xdnawin_device_context * dev, const ggml_tensor * node, struct xdna_plan * plan);
+static void xdna_build_uni_w(ggml_backend_xdnawin_uni_w & e, const ggml_tensor * tensor,
+                             const void * data, const struct ggml_xdnawin_geom & g);
 
 // ---------------------------------------------------------------------------
 // runtime facade: two engines, both resolved by name out of the shared library
@@ -728,7 +728,7 @@ static bool g_xrt_ctx_done = false;
 
 // the registry's destructor releases the backend handles but never destroys the
 // devices (ggml-backend-reg.cpp:182), so a process that exits without going
-// through ggml_backend_xdna_free leaves the hw_context and the device pinned in
+// through ggml_backend_xdnawin_free leaves the hw_context and the device pinned in
 // the runtime's system wide partition table (XDNA1_NOTES 6). the hook below runs
 // the same teardown that free does, and does nothing once that has emptied the
 // device list
@@ -2193,7 +2193,7 @@ void xdna_d2h(const void * bo, void * dst, size_t off, size_t size) {
 
 // ggml hands buffer ops an offset relative to the tensor; one BO holds every
 // tensor of a buffer, so add the tensor's position in it
-static size_t xdna_bo_off(ggml_backend_xdna_buffer_context * ctx, const ggml_tensor * tensor) {
+static size_t xdna_bo_off(ggml_backend_xdnawin_buffer_context * ctx, const ggml_tensor * tensor) {
     if (!ctx->base || !tensor->data) {
         return 0;
     }
@@ -2204,10 +2204,10 @@ static size_t xdna_bo_off(ggml_backend_xdna_buffer_context * ctx, const ggml_ten
 // manifest and planning
 // ---------------------------------------------------------------------------
 
-static void ggml_backend_xdna_buffer_free_buffer(ggml_backend_buffer_t buffer);
+static void ggml_backend_xdnawin_buffer_free_buffer(ggml_backend_buffer_t buffer);
 
 static bool ggml_backend_buffer_is_xdna(ggml_backend_buffer_t buffer) {
-    return buffer->iface.free_buffer == ggml_backend_xdna_buffer_free_buffer;
+    return buffer->iface.free_buffer == ggml_backend_xdnawin_buffer_free_buffer;
 }
 
 static bool xdna_is_preferred(int m) {
@@ -2218,7 +2218,7 @@ static bool xdna_is_preferred(int m) {
 // takes a packet head plus the container as it stands through one feed, while
 // the gemm slots read repacked MMUL operands. the manifest names the kernel, so
 // the artifact decides the path and no host side branch is guessed
-static bool xdna_is_ingest(const struct ggml_xdna_geom & g) {
+static bool xdna_is_ingest(const struct ggml_xdnawin_geom & g) {
     return std::strcmp(g.fn, "ingest_multi") == 0;
 }
 
@@ -2226,7 +2226,7 @@ static bool xdna_is_ingest(const struct ggml_xdna_geom & g) {
 // repacked MMUL feed with int32 accumulators, 4 is the universal packet feed
 // with f32 deferred-scaled outputs. the kernel name alone cannot tell them
 // apart, since both artifacts call their core gemm_packed
-static bool xdna_is_universal(const struct ggml_xdna_geom & g) {
+static bool xdna_is_universal(const struct ggml_xdnawin_geom & g) {
     return g.variant == XDNA_UNI_VARIANT && !xdna_is_ingest(g);
 }
 
@@ -2255,11 +2255,11 @@ static bool xdna_uni_type_ok(ggml_type t) {
 
 // the device's universal kernel slot, if it has one: its extents size every
 // cached weight block, so the cache and the staging share it
-static const struct ggml_xdna_geom * xdna_uni_geom(ggml_backend_xdna_device_context * dev) {
+static const struct ggml_xdnawin_geom * xdna_uni_geom(ggml_backend_xdnawin_device_context * dev) {
     if (!dev) {
         return NULL;
     }
-    for (const ggml_backend_xdna_rt_geom & rg : dev->geoms) {
+    for (const ggml_backend_xdnawin_rt_geom & rg : dev->geoms) {
         if (xdna_is_universal(rg.g)) {
             return &rg.g;
         }
@@ -2272,7 +2272,7 @@ static const struct ggml_xdna_geom * xdna_uni_geom(ggml_backend_xdna_device_cont
 // (xdna_ing_repack shuffles blocks, the requantizer dequantizes them), so the
 // slot's K has to divide both. nvfp4's ggml block is 64 values wide, so a 32
 // wide slot would have no block to read and would ship a zeroed container
-static bool xdna_ing_fit(const struct ggml_xdna_geom & g, enum ggml_type type) {
+static bool xdna_ing_fit(const struct ggml_xdnawin_geom & g, enum ggml_type type) {
     return g.M > 0 && g.N > 0 && g.K > 0
         && g.K % XDNA_ING_SUB == 0 && g.K % ggml_blck_size(type) == 0;
 }
@@ -2464,12 +2464,12 @@ int xdna_ing_stage(void * bo_in, void * bo_out, uint8_t * pack, int N, int K,
 // the kernel slot that will read a packed copy of a K x N weight: the largest M
 // among the matching slots, so one packed copy serves every plan that picks a
 // smaller chunk
-static bool xdna_geom_for(ggml_backend_xdna_device_context * dev, int64_t K, int64_t N, struct ggml_xdna_geom * out) {
+static bool xdna_geom_for(ggml_backend_xdnawin_device_context * dev, int64_t K, int64_t N, struct ggml_xdnawin_geom * out) {
     if (!dev || xdna_engine_of(dev->rt) != 1) {
         return false;
     }
     int best = 0;
-    for (const ggml_backend_xdna_rt_geom & rg : dev->geoms) {
+    for (const ggml_backend_xdnawin_rt_geom & rg : dev->geoms) {
         // an ingestion slot reads the container per submission and a universal
         // slot requantizes per band at staging time, so neither stands in for a
         // gemm slot's packed weight copy here
@@ -2488,11 +2488,11 @@ static bool xdna_geom_for(ggml_backend_xdna_device_context * dev, int64_t K, int
 // device keeps its weights where llama.cpp put them and streams one tile's
 // container per submission, so building a packed copy for it would spend a BO
 // nothing ever reads
-static bool xdna_has_packed_slot(ggml_backend_xdna_device_context * dev) {
+static bool xdna_has_packed_slot(ggml_backend_xdnawin_device_context * dev) {
     if (!dev || xdna_engine_of(dev->rt) != 1) {
         return false;
     }
-    for (const ggml_backend_xdna_rt_geom & rg : dev->geoms) {
+    for (const ggml_backend_xdnawin_rt_geom & rg : dev->geoms) {
         if (!xdna_is_ingest(rg.g) && !xdna_is_universal(rg.g)) {
             return true;
         }
@@ -2642,7 +2642,7 @@ void xdna_unpack_out(float * y, const int32_t * out, int M, int N, int K) {
 // the live rows are visited. bands count KSLICE slabs, and X lands per chain
 // row quarter so each core's slice copy is one contiguous run
 static void xdna_uni_pack_core(const float * xs, int64_t row_elems, int64_t c0, int64_t rows, int64_t kb,
-                               const struct ggml_xdna_geom & g, int8_t * xtiles, float * sa,
+                               const struct ggml_xdnawin_geom & g, int8_t * xtiles, float * sa,
                                int8_t * scratch) {
     const int M = g.M;
     const int K = XDNA_UNI_KSLICE;   // kb counts KSLICE bands, not the geom slot's K
@@ -2693,7 +2693,7 @@ static void xdna_uni_pack_core(const float * xs, int64_t row_elems, int64_t c0, 
 }
 
 static void xdna_uni_pack_acts(const ggml_tensor * src1, int64_t c0, int64_t rows, int64_t kb,
-                               const struct ggml_xdna_geom & g, int8_t * xtiles, float * sa,
+                               const struct ggml_xdnawin_geom & g, int8_t * xtiles, float * sa,
                                int8_t * scratch) {
     xdna_uni_pack_core((const float *) src1->data, src1->nb[1] / (int64_t) sizeof(float),
                        c0, rows, kb, g, xtiles, sa, scratch);
@@ -2715,8 +2715,8 @@ static void xdna_uni_pack_acts(const ggml_tensor * src1, int64_t c0, int64_t row
 // c0+1's at ktiles, and so on. the payload copy below is unchanged: xtiles/sa
 // already point at this chunk's pre-packed activations
 static void xdna_uni_stage(const ggml_tensor * src0, int64_t kb_base, int ktiles, int64_t ng, int cols,
-                           const struct ggml_xdna_geom & g, uint8_t * pack,
-                           const ggml_backend_xdna_uni_w * uni, const int8_t * xtiles,
+                           const struct ggml_xdnawin_geom & g, uint8_t * pack,
+                           const ggml_backend_xdnawin_uni_w * uni, const int8_t * xtiles,
                            const float * sa, int64_t xstride, const void * wdata,
                            int col_stride, int chunk_pkt_off) {
     const int M = g.M;
@@ -2845,10 +2845,10 @@ static void xdna_uni_stage(const ggml_tensor * src0, int64_t kb_base, int ktiles
 // straight and the host folds nothing out. the four columns are consecutive
 // output tiles; the k slots are separate submissions summed on the host
 // because the deferred scales carry no k axis
-static int xdna_run_universal(ggml_backend_xdna_device_context * dev, ggml_tensor * node,
+static int xdna_run_universal(ggml_backend_xdnawin_device_context * dev, ggml_tensor * node,
                               const struct xdna_plan & plan) {
-    const ggml_backend_xdna_rt_geom & rt = dev->geoms[plan.geom];
-    const struct ggml_xdna_geom & g = rt.g;
+    const ggml_backend_xdnawin_rt_geom & rt = dev->geoms[plan.geom];
+    const struct ggml_xdnawin_geom & g = rt.g;
     const int M = g.M;
     const int N = g.N;
     const int K = g.K;
@@ -2862,10 +2862,10 @@ static int xdna_run_universal(ggml_backend_xdna_device_context * dev, ggml_tenso
     // copies the cached block. a tensor that cannot be cached (an ultra-low-bit
     // container, extents that do not factor the slot) stays NULL and staging
     // requantizes it live
-    ggml_backend_xdna_uni_w * uni = NULL;
+    ggml_backend_xdnawin_uni_w * uni = NULL;
     {
         std::lock_guard<std::mutex> lock(dev->uni_mtx);
-        for (ggml_backend_xdna_uni_w & c : dev->uni) {
+        for (ggml_backend_xdnawin_uni_w & c : dev->uni) {
             if (c.tensor == src0 && c.expert == 0) {
                 uni = &c;
                 break;
@@ -3130,10 +3130,10 @@ static int xdna_run_universal(ggml_backend_xdna_device_context * dev, ggml_tenso
 // bucket the pairs by expert, run one node per expert that received rows
 // through the same ring against that expert's lazily packed sidecar, and
 // scatter the rows back at their (slot, token) byte offsets in the node
-static int xdna_run_universal_id(ggml_backend_xdna_device_context * dev, ggml_tensor * node,
+static int xdna_run_universal_id(ggml_backend_xdnawin_device_context * dev, ggml_tensor * node,
                                  const struct xdna_plan & plan) {
-    const ggml_backend_xdna_rt_geom & rt = dev->geoms[plan.geom];
-    const struct ggml_xdna_geom & g = rt.g;
+    const ggml_backend_xdnawin_rt_geom & rt = dev->geoms[plan.geom];
+    const struct ggml_xdnawin_geom & g = rt.g;
     const int M = g.M;
     const int N = g.N;
     const int K = g.K;
@@ -3268,11 +3268,11 @@ static int xdna_run_universal_id(ggml_backend_xdna_device_context * dev, ggml_te
         }
 
         // the expert's repacked sidecar, built on first route
-        ggml_backend_xdna_uni_w * uni = NULL;
+        ggml_backend_xdnawin_uni_w * uni = NULL;
         const void * wbase = (const uint8_t *) src0->data + (size_t) e * src0->nb[2];
         {
             std::lock_guard<std::mutex> lock(dev->uni_mtx);
-            for (ggml_backend_xdna_uni_w & c : dev->uni) {
+            for (ggml_backend_xdnawin_uni_w & c : dev->uni) {
                 if (c.tensor == src0 && c.expert == e) {
                     uni = &c;
                     break;
@@ -3280,7 +3280,7 @@ static int xdna_run_universal_id(ggml_backend_xdna_device_context * dev, ggml_te
             }
             if (!uni) {
                 dev->uni.push_back({ src0, e });
-                ggml_backend_xdna_uni_w & c = dev->uni.back();
+                ggml_backend_xdnawin_uni_w & c = dev->uni.back();
                 const auto t_side = std::chrono::steady_clock::now();
                 xdna_build_uni_w(c, src0, wbase, g);
                 if (xdna_perf_on) {
@@ -3471,7 +3471,7 @@ static size_t xdna_tile_bytes(int64_t K, int64_t N) {
 }
 
 // one kernel slot per line: "<M> <N> <K> <variant> <kernel name>"
-static int xdna_read_manifest(const char * path, struct ggml_xdna_geom * out, int max) {
+static int xdna_read_manifest(const char * path, struct ggml_xdnawin_geom * out, int max) {
     std::ifstream f(path);
     if (!f) {
         return 0;
@@ -3479,7 +3479,7 @@ static int xdna_read_manifest(const char * path, struct ggml_xdna_geom * out, in
     int             n = 0;
     std::string     line;
     while (n < max && std::getline(f, line)) {
-        struct ggml_xdna_geom g;
+        struct ggml_xdnawin_geom g;
         std::string name;
         std::istringstream ss(line);
         if (!(ss >> g.M >> g.N >> g.K >> g.variant >> name)) {
@@ -3501,7 +3501,7 @@ static int xdna_read_manifest(const char * path, struct ggml_xdna_geom * out, in
 // pair to one slice of the stacked [K, N, n_experts] weights. the gate cannot
 // see the ids' contents, so it charges the budget for the worst-case chunking:
 // each expert can waste up to M - 1 pad rows
-static bool xdna_make_plan_id(ggml_backend_xdna_device_context * dev, const ggml_tensor * node,
+static bool xdna_make_plan_id(ggml_backend_xdnawin_device_context * dev, const ggml_tensor * node,
                               struct xdna_plan * plan) {
     const ggml_tensor * src0 = node->src[0];
     const ggml_tensor * src1 = node->src[1];
@@ -3530,7 +3530,7 @@ static bool xdna_make_plan_id(ggml_backend_xdna_device_context * dev, const ggml
     if (geom < 0) {
         return false;
     }
-    const struct ggml_xdna_geom & g = dev->geoms[geom].g;
+    const struct ggml_xdnawin_geom & g = dev->geoms[geom].g;
 
     const int64_t K     = src0->ne[0];
     const int64_t n_out = node->ne[0];
@@ -3591,7 +3591,7 @@ static bool xdna_make_plan_id(ggml_backend_xdna_device_context * dev, const ggml
 
 // the gate and the compute path share this split, so a node the gate accepts can
 // never be rejected at compute time
-static bool xdna_make_plan(ggml_backend_xdna_device_context * dev, const ggml_tensor * node, struct xdna_plan * plan) {
+static bool xdna_make_plan(ggml_backend_xdnawin_device_context * dev, const ggml_tensor * node, struct xdna_plan * plan) {
     const bool id_op = node->op == GGML_OP_MUL_MAT_ID;
     if ((node->op != GGML_OP_MUL_MAT && !id_op) || !node->src[0] || !node->src[1] || (id_op && !node->src[2])) {
         return false;
@@ -3644,7 +3644,7 @@ static bool xdna_make_plan(ggml_backend_xdna_device_context * dev, const ggml_te
         if (!xdna_uni_type_ok(src0->type)) {
             return false;   // an ultra-low-bit container would pay a lossy requantization: keep the host track
         }
-        const struct ggml_xdna_geom & g = dev->geoms[0].g;
+        const struct ggml_xdnawin_geom & g = dev->geoms[0].g;
         if (K % g.K || n_out % g.N || !xdna_geom_fit(g.M, g.N, g.K)) {
             return false;
         }
@@ -3672,7 +3672,7 @@ static bool xdna_make_plan(ggml_backend_xdna_device_context * dev, const ggml_te
     bool     best_pref  = false;
 
     for (size_t i = 0; own_weights && i < dev->geoms.size(); ++i) {
-        const struct ggml_xdna_geom & g = dev->geoms[i].g;
+        const struct ggml_xdnawin_geom & g = dev->geoms[i].g;
         if ((int64_t) g.K != K || (int64_t) g.N != n_out) {
             continue;
         }
@@ -3729,7 +3729,7 @@ static bool xdna_make_plan(ggml_backend_xdna_device_context * dev, const ggml_te
     int      best_t  = -1;
     int64_t  best_kn = 0;
     for (size_t i = 0; i < dev->geoms.size(); ++i) {
-        const struct ggml_xdna_geom & g = dev->geoms[i].g;
+        const struct ggml_xdnawin_geom & g = dev->geoms[i].g;
         if (!xdna_geom_fit(g.M, g.N, g.K) || (int64_t) g.K > K || (int64_t) g.N > n_out) {
             continue;
         }
@@ -3755,7 +3755,7 @@ static bool xdna_make_plan(ggml_backend_xdna_device_context * dev, const ggml_te
         return false;
     }
 
-    const struct ggml_xdna_geom & g = dev->geoms[best_t].g;
+    const struct ggml_xdnawin_geom & g = dev->geoms[best_t].g;
     plan->geom    = best_t;
     plan->chunk   = g.M;
     plan->chunks  = (n_tok + g.M - 1) / g.M;
@@ -3768,7 +3768,7 @@ static bool xdna_make_plan(ggml_backend_xdna_device_context * dev, const ggml_te
 // convention must match the xclbin / xmlc handed to this backend
 // engine 1: the packed feed the kernel slot reads. only the W block is written
 // here; the acts block goes into the same BO per submission, see xdna_stage_feed
-static void xdna_repack_feed(const ggml_tensor * t, const void * data, void * bo, const struct ggml_xdna_geom & g) {
+static void xdna_repack_feed(const ggml_tensor * t, const void * data, void * bo, const struct ggml_xdnawin_geom & g) {
     const struct ggml_type_traits * qfns = ggml_get_type_traits(t->type);
     if (!qfns->to_float) {
         return;
@@ -3832,8 +3832,8 @@ static void xdna_repack_weight(const ggml_tensor * t, const void * data, void * 
 // tile-pack walk the staging used to do per token, run once here at load time
 // against the raw ggml bytes. blocks are indexed (k tile, output tile), k tile
 // outer, matching the packet a launch carries
-static void xdna_build_uni_w(ggml_backend_xdna_uni_w & e, const ggml_tensor * tensor,
-                             const void * data, const struct ggml_xdna_geom & g) {
+static void xdna_build_uni_w(ggml_backend_xdnawin_uni_w & e, const ggml_tensor * tensor,
+                             const void * data, const struct ggml_xdnawin_geom & g) {
     const int64_t K = tensor->ne[0];
     const int64_t N = tensor->ne[1];
     const int nk = XDNA_UNI_KSLICE;   // bands count KSLICE slabs, not the geom slot's K
@@ -3925,22 +3925,22 @@ static void xdna_build_uni_w(ggml_backend_xdna_uni_w & e, const ggml_tensor * te
 }
 
 // upload raw bytes, and keep the packed copy the kernels read next to them
-static void xdna_store(ggml_backend_xdna_buffer_context * ctx, const ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+static void xdna_store(ggml_backend_xdnawin_buffer_context * ctx, const ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     xdna_h2d(ctx->bo, data, xdna_bo_off(ctx, tensor) + offset, size);
 
     if (!ctx->bo || !ggml_is_quantized(tensor->type) || tensor->view_src || offset != 0 || size != ggml_nbytes(tensor)) {
         return;
     }
 
-    ggml_backend_xdna_packed * e = NULL;
-    for (ggml_backend_xdna_packed & p : ctx->packed) {
+    ggml_backend_xdnawin_packed * e = NULL;
+    for (ggml_backend_xdnawin_packed & p : ctx->packed) {
         if (p.tensor == tensor) {
             e = &p;
             break;
         }
     }
 
-    struct ggml_xdna_geom g;
+    struct ggml_xdnawin_geom g;
     const bool fitted = xdna_geom_for(ctx->dev, tensor->ne[0], tensor->ne[1], &g);
     if (!e) {
         // engine 1 writes the acts into the feed, so each ring slot needs its own
@@ -3988,7 +3988,7 @@ static void xdna_store(ggml_backend_xdna_buffer_context * ctx, const ggml_tensor
 // runtime keeps a system wide partition table, so BOs are never reallocated
 // while a graph runs. engine 1 carries the acts inside the packed weight BO for
 // the exact path, and needs its own feed BO for the tiled path
-static void xdna_ring_reserve(ggml_backend_xdna_device_context * dev, size_t in, size_t out) {
+static void xdna_ring_reserve(ggml_backend_xdnawin_device_context * dev, size_t in, size_t out) {
     if (in > dev->ring_in_bytes) {
         for (int s = 0; s < XDNA_RING_SLOTS; ++s) {
             xdna_free(dev->bo_in[s]);
@@ -4019,12 +4019,12 @@ static void xdna_ring_reserve(ggml_backend_xdna_device_context * dev, size_t in,
 // slot from the same table, so reserving these two sizes once at device
 // creation covers every graph the device will run and no BO is ever
 // reallocated while one is running
-static void xdna_ring_reserve_all(ggml_backend_xdna_device_context * dev) {
+static void xdna_ring_reserve_all(ggml_backend_xdnawin_device_context * dev) {
     size_t in  = 0;
     size_t out = 0;
 
-    for (const ggml_backend_xdna_rt_geom & rg : dev->geoms) {
-        const struct ggml_xdna_geom & g = rg.g;
+    for (const ggml_backend_xdnawin_rt_geom & rg : dev->geoms) {
+        const struct ggml_xdnawin_geom & g = rg.g;
         // engine 1's own feed: the tiled path pushes one tile's W block and the
         // acts block into it per submission, so it needs the same size the
         // kernel loads
@@ -4073,8 +4073,8 @@ static void xdna_ring_reserve_all(ggml_backend_xdna_device_context * dev) {
 // engine 1: quantize the rows, tile them, and push the acts block into the
 // weight BO at x_off. rows beyond the chunk stay zero so the padded rows
 // contribute nothing to the dot product
-static void xdna_stage_feed(ggml_backend_xdna_device_context * dev, const ggml_tensor * src1,
-                            int64_t c0, int64_t rows, const struct ggml_xdna_geom & g, void * feed_bo) {
+static void xdna_stage_feed(ggml_backend_xdnawin_device_context * dev, const ggml_tensor * src1,
+                            int64_t c0, int64_t rows, const struct ggml_xdnawin_geom & g, void * feed_bo) {
     const int M = g.M;
     const int N = g.N;
     const int K = g.K;
@@ -4095,7 +4095,7 @@ static void xdna_stage_feed(ggml_backend_xdna_device_context * dev, const ggml_t
 }
 
 // engine 2 stages the float rows into its own input ring
-static void xdna_stage_acts(ggml_backend_xdna_device_context * dev, const ggml_tensor * src1,
+static void xdna_stage_acts(ggml_backend_xdnawin_device_context * dev, const ggml_tensor * src1,
                             int64_t c0, int64_t rows, int64_t chunk, int slot) {
     const size_t row = src1->nb[1];
     xdna_h2d(dev->bo_in[slot], (const uint8_t *) src1->data + (size_t) c0 * row, 0, (size_t) rows * row);
@@ -4106,8 +4106,8 @@ static void xdna_stage_acts(ggml_backend_xdna_device_context * dev, const ggml_t
 
 // move one submission's result home and write the rows into the node: engine 1
 // gets tiled int32 accumulators that need unpacking, engine 2 float rows
-static int xdna_drain(ggml_backend_xdna_device_context * dev, void * run, void * out_bo, ggml_tensor * node,
-                      int64_t c0, int64_t rows, const struct ggml_xdna_geom & g) {
+static int xdna_drain(ggml_backend_xdnawin_device_context * dev, void * run, void * out_bo, ggml_tensor * node,
+                      int64_t c0, int64_t rows, const struct ggml_xdnawin_geom & g) {
     if (xdna_engine_of(dev->rt) != 1) {
         return xdna_exec_read(run, out_bo, (uint8_t *) node->data + (size_t) c0 * node->nb[1],
                               (size_t) rows * node->nb[1]);
@@ -4131,10 +4131,10 @@ static int xdna_drain(ggml_backend_xdna_device_context * dev, void * run, void *
 // pushed per (n, k) tile, and every row chunk reuses that W block. the kernel
 // leaves one int32 accumulator block per submission, so the k partials are
 // summed on the host before the row goes back into the node
-static int xdna_run_tiled(ggml_backend_xdna_device_context * dev, const ggml_tensor * node,
+static int xdna_run_tiled(ggml_backend_xdnawin_device_context * dev, const ggml_tensor * node,
                           const struct xdna_plan & plan) {
-    const ggml_backend_xdna_rt_geom & rt = dev->geoms[plan.geom];
-    const struct ggml_xdna_geom & g = rt.g;
+    const ggml_backend_xdnawin_rt_geom & rt = dev->geoms[plan.geom];
+    const struct ggml_xdnawin_geom & g = rt.g;
     const int M = g.M;
     const int N = g.N;
     const int K = g.K;
@@ -4242,10 +4242,10 @@ static int xdna_run_tiled(ggml_backend_xdna_device_context * dev, const ggml_ten
 // pushes it through the same slot, feed BO and output BO the gemm path uses. the
 // weights are streamed per tile because a whole layer is far past one BO, which
 // is how the tiled gemm path already reads them
-static int xdna_run_ingest(ggml_backend_xdna_device_context * dev, ggml_tensor * node,
+static int xdna_run_ingest(ggml_backend_xdnawin_device_context * dev, ggml_tensor * node,
                            const struct xdna_plan & plan) {
-    const ggml_backend_xdna_rt_geom & rt = dev->geoms[plan.geom];
-    const struct ggml_xdna_geom & g = rt.g;
+    const ggml_backend_xdnawin_rt_geom & rt = dev->geoms[plan.geom];
+    const struct ggml_xdnawin_geom & g = rt.g;
     const int M = g.M;
     const int N = g.N;
     const int K = g.K;
@@ -4353,9 +4353,9 @@ static int xdna_run_ingest(ggml_backend_xdna_device_context * dev, ggml_tensor *
 // buffer: one BO per ggml buffer, host-visible through xdna_map
 // ---------------------------------------------------------------------------
 
-static void ggml_backend_xdna_buffer_free_buffer(ggml_backend_buffer_t buffer) {
-    ggml_backend_xdna_buffer_context * ctx = (ggml_backend_xdna_buffer_context *) buffer->context;
-    for (ggml_backend_xdna_packed & e : ctx->packed) {
+static void ggml_backend_xdnawin_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    ggml_backend_xdnawin_buffer_context * ctx = (ggml_backend_xdnawin_buffer_context *) buffer->context;
+    for (ggml_backend_xdnawin_packed & e : ctx->packed) {
         for (int s = 0; s < XDNA_RING_SLOTS; ++s) {
             xdna_free(e.bo[s]);
         }
@@ -4364,11 +4364,11 @@ static void ggml_backend_xdna_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     delete ctx;
 }
 
-static void * ggml_backend_xdna_buffer_get_base(ggml_backend_buffer_t buffer) {
-    return ((ggml_backend_xdna_buffer_context *) buffer->context)->base;
+static void * ggml_backend_xdnawin_buffer_get_base(ggml_backend_buffer_t buffer) {
+    return ((ggml_backend_xdnawin_buffer_context *) buffer->context)->base;
 }
 
-static enum ggml_status ggml_backend_xdna_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
+static enum ggml_status ggml_backend_xdnawin_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     GGML_UNUSED(buffer);
     if (ggml_is_quantized(tensor->type) && !ggml_is_contiguous(tensor)) {
         GGML_LOG_WARN("%s: quantized view %s has no tile-packed copy on the NPU\n", __func__, tensor->name);
@@ -4376,9 +4376,9 @@ static enum ggml_status ggml_backend_xdna_buffer_init_tensor(ggml_backend_buffer
     return GGML_STATUS_SUCCESS;
 }
 
-static void ggml_backend_xdna_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+static void ggml_backend_xdnawin_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     GGML_UNUSED(tensor);
-    ggml_backend_xdna_buffer_context * ctx = (ggml_backend_xdna_buffer_context *) buffer->context;
+    ggml_backend_xdnawin_buffer_context * ctx = (ggml_backend_xdnawin_buffer_context *) buffer->context;
     if (!ctx->bo || size == 0) {
         return;
     }
@@ -4390,28 +4390,28 @@ static void ggml_backend_xdna_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     }
 }
 
-static void ggml_backend_xdna_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
-    xdna_store((ggml_backend_xdna_buffer_context *) buffer->context, tensor, data, offset, size);
+static void ggml_backend_xdnawin_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    xdna_store((ggml_backend_xdnawin_buffer_context *) buffer->context, tensor, data, offset, size);
 }
 
 // weights round-trip as the raw ggml bytes; the tile-packed copy is one sided
-static void ggml_backend_xdna_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
-    ggml_backend_xdna_buffer_context * ctx = (ggml_backend_xdna_buffer_context *) buffer->context;
+static void ggml_backend_xdnawin_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    ggml_backend_xdnawin_buffer_context * ctx = (ggml_backend_xdnawin_buffer_context *) buffer->context;
     if (ctx->bo) {
         xdna_d2h(ctx->bo, data, xdna_bo_off(ctx, tensor) + offset, size);
     }
 }
 
-static void ggml_backend_xdna_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
-    ggml_backend_xdna_buffer_context * ctx = (ggml_backend_xdna_buffer_context *) buffer->context;
+static void ggml_backend_xdnawin_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    ggml_backend_xdnawin_buffer_context * ctx = (ggml_backend_xdnawin_buffer_context *) buffer->context;
     const size_t off = xdna_bo_off(ctx, tensor) + offset;
     for (size_t i = 0; i < n_copies; ++i) {
         xdna_h2d(ctx->bo, (const uint8_t *) data + i * stride_data, off + i * stride_tensor, size);
     }
 }
 
-static void ggml_backend_xdna_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
-    ggml_backend_xdna_buffer_context * ctx = (ggml_backend_xdna_buffer_context *) buffer->context;
+static void ggml_backend_xdnawin_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    ggml_backend_xdnawin_buffer_context * ctx = (ggml_backend_xdnawin_buffer_context *) buffer->context;
     const size_t off = xdna_bo_off(ctx, tensor) + offset;
     for (size_t i = 0; i < n_copies; ++i) {
         xdna_d2h(ctx->bo, (uint8_t *) data + i * stride_data, off + i * stride_tensor, size);
@@ -4419,15 +4419,15 @@ static void ggml_backend_xdna_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
 }
 
 // the generic get + set fallback is exact here: get returns the raw bytes and set repacks them
-static bool ggml_backend_xdna_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+static bool ggml_backend_xdnawin_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
     GGML_UNUSED(buffer);
     GGML_UNUSED(src);
     GGML_UNUSED(dst);
     return false;
 }
 
-static void ggml_backend_xdna_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
-    ggml_backend_xdna_buffer_context * ctx = (ggml_backend_xdna_buffer_context *) buffer->context;
+static void ggml_backend_xdnawin_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    ggml_backend_xdnawin_buffer_context * ctx = (ggml_backend_xdnawin_buffer_context *) buffer->context;
     if (!ctx->bo) {
         return;
     }
@@ -4439,135 +4439,135 @@ static void ggml_backend_xdna_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     }
 }
 
-static void ggml_backend_xdna_buffer_reset(ggml_backend_buffer_t buffer) {
+static void ggml_backend_xdnawin_buffer_reset(ggml_backend_buffer_t buffer) {
     GGML_UNUSED(buffer);
 }
 
-static ggml_backend_buffer_i ggml_backend_xdna_buffer_interface = {
-    /* .free_buffer     = */ ggml_backend_xdna_buffer_free_buffer,
-    /* .get_base        = */ ggml_backend_xdna_buffer_get_base,
-    /* .init_tensor     = */ ggml_backend_xdna_buffer_init_tensor,
-    /* .memset_tensor   = */ ggml_backend_xdna_buffer_memset_tensor,
-    /* .set_tensor      = */ ggml_backend_xdna_buffer_set_tensor,
-    /* .get_tensor      = */ ggml_backend_xdna_buffer_get_tensor,
-    /* .set_tensor_2d   = */ ggml_backend_xdna_buffer_set_tensor_2d,
-    /* .get_tensor_2d   = */ ggml_backend_xdna_buffer_get_tensor_2d,
-    /* .cpy_tensor      = */ ggml_backend_xdna_buffer_cpy_tensor,
-    /* .clear           = */ ggml_backend_xdna_buffer_clear,
-    /* .reset           = */ ggml_backend_xdna_buffer_reset,
+static ggml_backend_buffer_i ggml_backend_xdnawin_buffer_interface = {
+    /* .free_buffer     = */ ggml_backend_xdnawin_buffer_free_buffer,
+    /* .get_base        = */ ggml_backend_xdnawin_buffer_get_base,
+    /* .init_tensor     = */ ggml_backend_xdnawin_buffer_init_tensor,
+    /* .memset_tensor   = */ ggml_backend_xdnawin_buffer_memset_tensor,
+    /* .set_tensor      = */ ggml_backend_xdnawin_buffer_set_tensor,
+    /* .get_tensor      = */ ggml_backend_xdnawin_buffer_get_tensor,
+    /* .set_tensor_2d   = */ ggml_backend_xdnawin_buffer_set_tensor_2d,
+    /* .get_tensor_2d   = */ ggml_backend_xdnawin_buffer_get_tensor_2d,
+    /* .cpy_tensor      = */ ggml_backend_xdnawin_buffer_cpy_tensor,
+    /* .clear           = */ ggml_backend_xdnawin_buffer_clear,
+    /* .reset           = */ ggml_backend_xdnawin_buffer_reset,
 };
 
 // ---------------------------------------------------------------------------
 // buffer type
 // ---------------------------------------------------------------------------
 
-static const char * ggml_backend_xdna_buffer_type_name(ggml_backend_buffer_type_t buft) {
-    return ((ggml_backend_xdna_buffer_type_context *) buft->context)->name.c_str();
+static const char * ggml_backend_xdnawin_buffer_type_name(ggml_backend_buffer_type_t buft) {
+    return ((ggml_backend_xdnawin_buffer_type_context *) buft->context)->name.c_str();
 }
 
-static ggml_backend_buffer_t ggml_backend_xdna_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
-    ggml_backend_xdna_device_context * dev = (ggml_backend_xdna_device_context *) buft->device->context;
+static ggml_backend_buffer_t ggml_backend_xdnawin_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    ggml_backend_xdnawin_device_context * dev = (ggml_backend_xdnawin_device_context *) buft->device->context;
 
     void * bo = xdna_bo(dev->rt, size);
     if (!bo) {
         return NULL;
     }
-    ggml_backend_xdna_buffer_context * ctx = new ggml_backend_xdna_buffer_context{ dev->rt, bo, xdna_map(bo), {}, dev };
+    ggml_backend_xdnawin_buffer_context * ctx = new ggml_backend_xdnawin_buffer_context{ dev->rt, bo, xdna_map(bo), {}, dev };
 
-    return ggml_backend_buffer_init(buft, ggml_backend_xdna_buffer_interface, ctx, size);
+    return ggml_backend_buffer_init(buft, ggml_backend_xdnawin_buffer_interface, ctx, size);
 }
 
-static size_t ggml_backend_xdna_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
+static size_t ggml_backend_xdnawin_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(buft);
     return XDNA_ALIGN;
 }
 
-static size_t ggml_backend_xdna_buffer_type_get_alignment_n(ggml_backend_buffer_type_t buft, size_t n) {
+static size_t ggml_backend_xdnawin_buffer_type_get_alignment_n(ggml_backend_buffer_type_t buft, size_t n) {
     GGML_UNUSED(buft);
     GGML_UNUSED(n);
     return XDNA_ALIGN;
 }
 
-static size_t ggml_backend_xdna_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
+static size_t ggml_backend_xdnawin_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(buft);
     return SIZE_MAX;
 }
 
 // the tile-packed copy lives in its own BO, the buffer keeps the raw ggml bytes
-static size_t ggml_backend_xdna_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+static size_t ggml_backend_xdnawin_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
     GGML_UNUSED(buft);
     return ggml_nbytes(tensor);
 }
 
 // the device-mode buffer is a host-mapped BO: the CPU backend reads/writes it in
 // place, so the sched treats it as host and runs non-NPU ops there without copies
-static bool ggml_backend_xdna_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
+static bool ggml_backend_xdnawin_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(buft);
-    return xdna_policy.mode == GGML_XDNA_MODE_DEVICE;
+    return xdna_policy.mode == GGML_XDNAWIN_MODE_DEVICE;
 }
 
-static ggml_backend_buffer_type_i ggml_backend_xdna_buffer_type_interface = {
-    /* .get_name         = */ ggml_backend_xdna_buffer_type_name,
-    /* .alloc_buffer     = */ ggml_backend_xdna_buffer_type_alloc_buffer,
+static ggml_backend_buffer_type_i ggml_backend_xdnawin_buffer_type_interface = {
+    /* .get_name         = */ ggml_backend_xdnawin_buffer_type_name,
+    /* .alloc_buffer     = */ ggml_backend_xdnawin_buffer_type_alloc_buffer,
     /* .alloc_buffer_n   = */ NULL,
-    /* .get_alignment    = */ ggml_backend_xdna_buffer_type_get_alignment,
-    /* .get_max_size     = */ ggml_backend_xdna_buffer_type_get_max_size,
-    /* .get_alloc_size   = */ ggml_backend_xdna_buffer_type_get_alloc_size,
+    /* .get_alignment    = */ ggml_backend_xdnawin_buffer_type_get_alignment,
+    /* .get_max_size     = */ ggml_backend_xdnawin_buffer_type_get_max_size,
+    /* .get_alloc_size   = */ ggml_backend_xdnawin_buffer_type_get_alloc_size,
     /* .get_alloc_size_n = */ NULL,
-    /* .is_host          = */ ggml_backend_xdna_buffer_type_is_host,
+    /* .is_host          = */ ggml_backend_xdnawin_buffer_type_is_host,
 };
 
 // ---------------------------------------------------------------------------
 // backend
 // ---------------------------------------------------------------------------
 
-static const char * ggml_backend_xdna_name(ggml_backend_t backend) {
-    return ((ggml_backend_xdna_context *) backend->context)->name.c_str();
+static const char * ggml_backend_xdnawin_name(ggml_backend_t backend) {
+    return ((ggml_backend_xdnawin_context *) backend->context)->name.c_str();
 }
 
-static void ggml_backend_xdna_backend_free(ggml_backend_t backend) {
+static void ggml_backend_xdnawin_backend_free(ggml_backend_t backend) {
     // the exit hook runs after the host has torn its log callback down, so the
     // counters are dumped here while the device and the logger are still alive
     if (xdna_perf_on) {
-        ggml_backend_xdna_perf_report();
+        ggml_backend_xdnawin_perf_report();
     }
-    delete (ggml_backend_xdna_context *) backend->context;
+    delete (ggml_backend_xdnawin_context *) backend->context;
     delete backend;
 }
 
-static void ggml_backend_xdna_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+static void ggml_backend_xdnawin_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     GGML_UNUSED(backend);
     if (tensor->buffer) {
-        xdna_store((ggml_backend_xdna_buffer_context *) tensor->buffer->context, tensor, data, offset, size);
+        xdna_store((ggml_backend_xdnawin_buffer_context *) tensor->buffer->context, tensor, data, offset, size);
     }
 }
 
-static void ggml_backend_xdna_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+static void ggml_backend_xdnawin_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     GGML_UNUSED(backend);
     if (tensor->buffer) {
-        ggml_backend_xdna_buffer_context * ctx = (ggml_backend_xdna_buffer_context *) tensor->buffer->context;
+        ggml_backend_xdnawin_buffer_context * ctx = (ggml_backend_xdnawin_buffer_context *) tensor->buffer->context;
         xdna_d2h(ctx->bo, data, xdna_bo_off(ctx, tensor) + offset, size);
     }
 }
 
-static void ggml_backend_xdna_set_tensor_2d_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+static void ggml_backend_xdnawin_set_tensor_2d_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     GGML_UNUSED(backend);
     if (!tensor->buffer) {
         return;
     }
-    ggml_backend_xdna_buffer_context * ctx = (ggml_backend_xdna_buffer_context *) tensor->buffer->context;
+    ggml_backend_xdnawin_buffer_context * ctx = (ggml_backend_xdnawin_buffer_context *) tensor->buffer->context;
     const size_t off = xdna_bo_off(ctx, tensor) + offset;
     for (size_t i = 0; i < n_copies; ++i) {
         xdna_h2d(ctx->bo, (const uint8_t *) data + i * stride_data, off + i * stride_tensor, size);
     }
 }
 
-static void ggml_backend_xdna_get_tensor_2d_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+static void ggml_backend_xdnawin_get_tensor_2d_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     GGML_UNUSED(backend);
     if (!tensor->buffer) {
         return;
     }
-    ggml_backend_xdna_buffer_context * ctx = (ggml_backend_xdna_buffer_context *) tensor->buffer->context;
+    ggml_backend_xdnawin_buffer_context * ctx = (ggml_backend_xdnawin_buffer_context *) tensor->buffer->context;
     const size_t off = xdna_bo_off(ctx, tensor) + offset;
     for (size_t i = 0; i < n_copies; ++i) {
         xdna_d2h(ctx->bo, (uint8_t *) data + i * stride_data, off + i * stride_tensor, size);
@@ -4576,13 +4576,13 @@ static void ggml_backend_xdna_get_tensor_2d_async(ggml_backend_t backend, const 
 
 // graph_compute drains every submission before returning, so there is nothing
 // outstanding here
-static void ggml_backend_xdna_synchronize(ggml_backend_t backend) {
+static void ggml_backend_xdnawin_synchronize(ggml_backend_t backend) {
     GGML_UNUSED(backend);
 }
 
 // the host runner a device-mode graph runs its glue on. it is made on first use,
 // once the registry is up, and kept for the life of the device
-static ggml_backend_t xdna_host_runner(ggml_backend_xdna_device_context * dev) {
+static ggml_backend_t xdna_host_runner(ggml_backend_xdnawin_device_context * dev) {
     if (!dev->cpu_backend) {
         dev->cpu_backend = ggml_backend_cpu_init();
         if (!dev->cpu_backend) {
@@ -4593,9 +4593,9 @@ static ggml_backend_t xdna_host_runner(ggml_backend_xdna_device_context * dev) {
 }
 
 // one planned node through the ring: the plan decides the split, the ring services it
-static enum ggml_status xdna_compute_node(ggml_backend_xdna_device_context * dev, ggml_tensor * node, const struct xdna_plan * plan) {
-    const ggml_backend_xdna_rt_geom & rt = dev->geoms[plan->geom];
-    const struct ggml_xdna_geom & g = rt.g;
+static enum ggml_status xdna_compute_node(ggml_backend_xdnawin_device_context * dev, ggml_tensor * node, const struct xdna_plan * plan) {
+    const ggml_backend_xdnawin_rt_geom & rt = dev->geoms[plan->geom];
+    const struct ggml_xdnawin_geom & g = rt.g;
     const int engine  = xdna_engine_of(dev->rt);
     const int64_t n_tok = node->ne[1];
 
@@ -4630,8 +4630,8 @@ static enum ggml_status xdna_compute_node(ggml_backend_xdna_device_context * dev
     }
 
     void * w_bo[XDNA_RING_SLOTS] = { NULL };
-    ggml_backend_xdna_buffer_context * w_ctx = (ggml_backend_xdna_buffer_context *) node->src[0]->buffer->context;
-    for (const ggml_backend_xdna_packed & e : w_ctx->packed) {
+    ggml_backend_xdnawin_buffer_context * w_ctx = (ggml_backend_xdnawin_buffer_context *) node->src[0]->buffer->context;
+    for (const ggml_backend_xdnawin_packed & e : w_ctx->packed) {
         if (e.tensor == node->src[0]) {
             for (int s = 0; s < XDNA_RING_SLOTS; ++s) {
                 w_bo[s] = e.bo[s] ? e.bo[s] : e.bo[0];
@@ -4705,7 +4705,7 @@ static enum ggml_status xdna_compute_node(ggml_backend_xdna_device_context * dev
 
 // whether the geometry table has a slot for this node, without the caller
 // keeping a plan of its own
-static inline bool xdna_has_plan(ggml_backend_xdna_device_context * dev, const ggml_tensor * node) {
+static inline bool xdna_has_plan(ggml_backend_xdnawin_device_context * dev, const ggml_tensor * node) {
     if (ggml_is_view(node) || node->op == GGML_OP_NONE) {
         return false;
     }
@@ -4727,15 +4727,15 @@ static struct ggml_cgraph xdna_graph_view(ggml_cgraph * cgraph0, int i0, int i1)
     return view;
 }
 
-static enum ggml_status ggml_backend_xdna_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
-    ggml_backend_xdna_device_context * dev = (ggml_backend_xdna_device_context *) backend->device->context;
+static enum ggml_status ggml_backend_xdnawin_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    ggml_backend_xdnawin_device_context * dev = (ggml_backend_xdnawin_device_context *) backend->device->context;
 
     for (int i = 0; i < cgraph->n_nodes;) {
         ggml_tensor * node = cgraph->nodes[i];
 
         struct xdna_plan plan;
         const bool planned = xdna_make_plan(dev, node, &plan);
-        if (!planned && xdna_policy.mode != GGML_XDNA_MODE_DEVICE) {
+        if (!planned && xdna_policy.mode != GGML_XDNAWIN_MODE_DEVICE) {
             // the co-processor mode: the sched puts only planned nodes in this
             // graph, so anything else here is a gate that changed its mind
             if (!ggml_is_view(node) && node->op != GGML_OP_NONE) {
@@ -4778,32 +4778,32 @@ static enum ggml_status ggml_backend_xdna_graph_compute(ggml_backend_t backend, 
 
 // the ring drains every submission before graph_compute returns, so a recorded
 // event is already in the past and a wait has nothing to hold on
-static void ggml_backend_xdna_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
+static void ggml_backend_xdnawin_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     GGML_UNUSED(backend);
     GGML_UNUSED(event);
 }
 
-static void ggml_backend_xdna_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
+static void ggml_backend_xdnawin_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
     GGML_UNUSED(backend);
     GGML_UNUSED(event);
 }
 
-static ggml_backend_i ggml_backend_xdna_interface = {
-    /* .get_name                = */ ggml_backend_xdna_name,
-    /* .free                    = */ ggml_backend_xdna_backend_free,
-    /* .set_tensor_async        = */ ggml_backend_xdna_set_tensor_async,
-    /* .get_tensor_async        = */ ggml_backend_xdna_get_tensor_async,
-    /* .set_tensor_2d_async     = */ ggml_backend_xdna_set_tensor_2d_async,
-    /* .get_tensor_2d_async     = */ ggml_backend_xdna_get_tensor_2d_async,
+static ggml_backend_i ggml_backend_xdnawin_interface = {
+    /* .get_name                = */ ggml_backend_xdnawin_name,
+    /* .free                    = */ ggml_backend_xdnawin_backend_free,
+    /* .set_tensor_async        = */ ggml_backend_xdnawin_set_tensor_async,
+    /* .get_tensor_async        = */ ggml_backend_xdnawin_get_tensor_async,
+    /* .set_tensor_2d_async     = */ ggml_backend_xdnawin_set_tensor_2d_async,
+    /* .get_tensor_2d_async     = */ ggml_backend_xdnawin_get_tensor_2d_async,
     /* .cpy_tensor_async        = */ NULL,
-    /* .synchronize             = */ ggml_backend_xdna_synchronize,
+    /* .synchronize             = */ ggml_backend_xdnawin_synchronize,
     /* .graph_plan_create       = */ NULL,
     /* .graph_plan_free         = */ NULL,
     /* .graph_plan_update       = */ NULL,
     /* .graph_plan_compute      = */ NULL,
-    /* .graph_compute           = */ ggml_backend_xdna_graph_compute,
-    /* .event_record            = */ ggml_backend_xdna_event_record,
-    /* .event_wait              = */ ggml_backend_xdna_event_wait,
+    /* .graph_compute           = */ ggml_backend_xdnawin_graph_compute,
+    /* .event_record            = */ ggml_backend_xdnawin_event_record,
+    /* .event_wait              = */ ggml_backend_xdnawin_event_wait,
     /* .graph_optimize          = */ NULL,
 };
 
@@ -4811,12 +4811,12 @@ static ggml_backend_i ggml_backend_xdna_interface = {
 // device
 // ---------------------------------------------------------------------------
 
-static const char * ggml_backend_xdna_device_name(ggml_backend_dev_t dev) {
-    return ((ggml_backend_xdna_device_context *) dev->context)->name.c_str();
+static const char * ggml_backend_xdnawin_device_name(ggml_backend_dev_t dev) {
+    return ((ggml_backend_xdnawin_device_context *) dev->context)->name.c_str();
 }
 
-static const char * ggml_backend_xdna_device_description(ggml_backend_dev_t dev) {
-    return ((ggml_backend_xdna_device_context *) dev->context)->description.c_str();
+static const char * ggml_backend_xdnawin_device_description(ggml_backend_dev_t dev) {
+    return ((ggml_backend_xdnawin_device_context *) dev->context)->description.c_str();
 }
 
 // the device owns only the staging it reserved at creation; it has no pool to
@@ -4825,12 +4825,12 @@ static const char * ggml_backend_xdna_device_description(ggml_backend_dev_t dev)
 // share of the model, which it cannot serve: it runs only the MUL_MAT nodes that
 // have a kernel slot, and llama.cpp aborts when a pre-allocated tensor lands in a
 // buffer whose ops the device cannot run (ggml-backend.cpp:1089)
-static void ggml_backend_xdna_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
-    const ggml_backend_xdna_device_context * dctx = (const ggml_backend_xdna_device_context *) dev->context;
+static void ggml_backend_xdnawin_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
+    const ggml_backend_xdnawin_device_context * dctx = (const ggml_backend_xdnawin_device_context *) dev->context;
 
     // the co-processor mode owns no share of the model: reporting room here would
     // make llama-model.cpp hand the device a share it cannot serve
-    if (xdna_policy.mode != GGML_XDNA_MODE_DEVICE) {
+    if (xdna_policy.mode != GGML_XDNAWIN_MODE_DEVICE) {
         *total = dctx->ring_in_bytes + dctx->ring_out_bytes;
         *free  = 0;   // already reserved; nothing here to split the model across
         return;
@@ -4850,9 +4850,9 @@ static void ggml_backend_xdna_device_get_memory(ggml_backend_dev_t dev, size_t *
     *free  = 0;
 }
 
-static enum ggml_backend_dev_type ggml_backend_xdna_device_get_type(ggml_backend_dev_t dev) {
+static enum ggml_backend_dev_type ggml_backend_xdnawin_device_get_type(ggml_backend_dev_t dev) {
     GGML_UNUSED(dev);
-    if (xdna_policy.mode == GGML_XDNA_MODE_DEVICE) {
+    if (xdna_policy.mode == GGML_XDNAWIN_MODE_DEVICE) {
         // an integrated GPU class device: it hosts its own tensors out of host
         // memory, which is what the layer splitter and --fit split across
         return GGML_BACKEND_DEVICE_TYPE_IGPU;
@@ -4863,29 +4863,29 @@ static enum ggml_backend_dev_type ggml_backend_xdna_device_get_type(ggml_backend
     return GGML_BACKEND_DEVICE_TYPE_ACCEL;
 }
 
-static void ggml_backend_xdna_device_get_props(ggml_backend_dev_t dev, struct ggml_backend_dev_props * props) {
-    props->name        = ggml_backend_xdna_device_name(dev);
-    props->description = ggml_backend_xdna_device_description(dev);
-    props->type        = ggml_backend_xdna_device_get_type(dev);
-    ggml_backend_xdna_device_get_memory(dev, &props->memory_free, &props->memory_total);
+static void ggml_backend_xdnawin_device_get_props(ggml_backend_dev_t dev, struct ggml_backend_dev_props * props) {
+    props->name        = ggml_backend_xdnawin_device_name(dev);
+    props->description = ggml_backend_xdnawin_device_description(dev);
+    props->type        = ggml_backend_xdnawin_device_get_type(dev);
+    ggml_backend_xdnawin_device_get_memory(dev, &props->memory_free, &props->memory_total);
     props->caps = {
         /* .async                 = */ true,
         /* .host_buffer           = */ false,
         /* .buffer_from_host_ptr  = */ false,
-        /* .events                = */ xdna_policy.mode == GGML_XDNA_MODE_DEVICE,
+        /* .events                = */ xdna_policy.mode == GGML_XDNAWIN_MODE_DEVICE,
         /* .mmap_support          = */ false,
     };
 }
 
-static ggml_backend_t ggml_backend_xdna_device_init(ggml_backend_dev_t dev, const char * params) {
+static ggml_backend_t ggml_backend_xdnawin_device_init(ggml_backend_dev_t dev, const char * params) {
     GGML_UNUSED(params);
-    ggml_backend_xdna_device_context * dctx = (ggml_backend_xdna_device_context *) dev->context;
+    ggml_backend_xdnawin_device_context * dctx = (ggml_backend_xdnawin_device_context *) dev->context;
 
-    ggml_backend_xdna_context * ctx = new ggml_backend_xdna_context{ dctx->name, dctx };
+    ggml_backend_xdnawin_context * ctx = new ggml_backend_xdnawin_context{ dctx->name, dctx };
 
     return new ggml_backend{
-        /* .guid    = */ ggml_backend_xdna_guid(),
-        /* .iface   = */ ggml_backend_xdna_interface,
+        /* .guid    = */ ggml_backend_xdnawin_guid(),
+        /* .iface   = */ ggml_backend_xdnawin_interface,
         /* .device  = */ dev,
         /* .context = */ ctx,
     };
@@ -4896,12 +4896,12 @@ static ggml_backend_t ggml_backend_xdna_device_init(ggml_backend_dev_t dev, cons
 // buffer and a tensor that lands here needs no re-laying. apps that load the
 // backends before parsing --xdna-mode create the device under the default mode,
 // so the type is made on demand the first time a device-mode query needs it
-static void xdna_ensure_buft(ggml_backend_xdna_device_context * ctx, ggml_backend_dev_t dev) {
+static void xdna_ensure_buft(ggml_backend_xdnawin_device_context * ctx, ggml_backend_dev_t dev) {
     if (!ctx->buft) {
         ctx->buft = new ggml_backend_buffer_type{
-            /* .iface   = */ ggml_backend_xdna_buffer_type_interface,
+            /* .iface   = */ ggml_backend_xdnawin_buffer_type_interface,
             /* .device  = */ dev,
-            /* .context = */ new ggml_backend_xdna_buffer_type_context{ "XDNA" },
+            /* .context = */ new ggml_backend_xdnawin_buffer_type_context{ "XDNAWIN" },
         };
     }
 }
@@ -4911,9 +4911,9 @@ static void xdna_ensure_buft(ggml_backend_xdna_device_context * ctx, ggml_backen
 // there would make the model loader re-lay the tensors that land in it. in device
 // mode the device is standalone and does host its own tensors, in the BO backed
 // buffer type attached to it
-static ggml_backend_buffer_type_t ggml_backend_xdna_device_get_buffer_type(ggml_backend_dev_t dev) {
-    ggml_backend_xdna_device_context * dctx = (ggml_backend_xdna_device_context *) dev->context;
-    if (xdna_policy.mode == GGML_XDNA_MODE_DEVICE) {
+static ggml_backend_buffer_type_t ggml_backend_xdnawin_device_get_buffer_type(ggml_backend_dev_t dev) {
+    ggml_backend_xdnawin_device_context * dctx = (ggml_backend_xdnawin_device_context *) dev->context;
+    if (xdna_policy.mode == GGML_XDNAWIN_MODE_DEVICE) {
         xdna_ensure_buft(dctx, dev);
         return dctx->buft;
     }
@@ -4973,9 +4973,9 @@ static bool xdna_glue_ok(const ggml_tensor * op) {
     }
 }
 
-static bool ggml_backend_xdna_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
-    ggml_backend_xdna_device_context * dctx = (ggml_backend_xdna_device_context *) dev->context;
-    if (xdna_policy.mode == GGML_XDNA_MODE_OFF) {
+static bool ggml_backend_xdnawin_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+    ggml_backend_xdnawin_device_context * dctx = (ggml_backend_xdnawin_device_context *) dev->context;
+    if (xdna_policy.mode == GGML_XDNAWIN_MODE_OFF) {
         // the device stays alive for the registry (it snapshotted the pointer at
         // load time), but off mode claims nothing: no node runs on it
         return false;
@@ -4984,7 +4984,7 @@ static bool ggml_backend_xdna_device_supports_op(ggml_backend_dev_t dev, const g
     if (xdna_make_plan(dctx, op, &plan)) {
         return true;
     }
-    if (xdna_policy.mode != GGML_XDNA_MODE_DEVICE) {
+    if (xdna_policy.mode != GGML_XDNAWIN_MODE_DEVICE) {
         return false;
     }
     // device mode claims only the empty ops (the weights and views pinned in its
@@ -4997,17 +4997,17 @@ static bool ggml_backend_xdna_device_supports_op(ggml_backend_dev_t dev, const g
 // is in reach, so the sched never copies a tensor to serve a node there. in
 // device mode it also serves its own buffer type, which is where its share of
 // the model lives
-static bool ggml_backend_xdna_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
-    ggml_backend_xdna_device_context * dctx = (ggml_backend_xdna_device_context *) dev->context;
-    if (xdna_policy.mode == GGML_XDNA_MODE_DEVICE && buft == dctx->buft) {
+static bool ggml_backend_xdnawin_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+    ggml_backend_xdnawin_device_context * dctx = (ggml_backend_xdnawin_device_context *) dev->context;
+    if (xdna_policy.mode == GGML_XDNAWIN_MODE_DEVICE && buft == dctx->buft) {
         return true;
     }
     return ggml_backend_buft_is_host(buft);
 }
 
-static bool ggml_backend_xdna_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
-    ggml_backend_xdna_device_context * dctx = (ggml_backend_xdna_device_context *) dev->context;
-    if (xdna_policy.mode != GGML_XDNA_MODE_DEVICE) {
+static bool ggml_backend_xdnawin_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+    ggml_backend_xdnawin_device_context * dctx = (ggml_backend_xdnawin_device_context *) dev->context;
+    if (xdna_policy.mode != GGML_XDNAWIN_MODE_DEVICE) {
         // the NPU partitions work, it must not steal nodes from the CPU path
         return false;
     }
@@ -5019,39 +5019,39 @@ static bool ggml_backend_xdna_device_offload_op(ggml_backend_dev_t dev, const gg
 // the ring drains every submission before graph_compute returns, so an event on
 // this device marks a point that is already in the past: recording and waiting
 // cost nothing and never reorder work
-static ggml_backend_event_t ggml_backend_xdna_device_event_new(ggml_backend_dev_t dev) {
+static ggml_backend_event_t ggml_backend_xdnawin_device_event_new(ggml_backend_dev_t dev) {
     return new ggml_backend_event{
         /* .device  = */ dev,
         /* .context = */ NULL,
     };
 }
 
-static void ggml_backend_xdna_device_event_free(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+static void ggml_backend_xdnawin_device_event_free(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     GGML_UNUSED(dev);
     delete event;
 }
 
-static void ggml_backend_xdna_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+static void ggml_backend_xdnawin_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     GGML_UNUSED(dev);
     GGML_UNUSED(event);
 }
 
-static const struct ggml_backend_device_i ggml_backend_xdna_device_i = {
-    /* .get_name             = */ ggml_backend_xdna_device_name,
-    /* .get_description      = */ ggml_backend_xdna_device_description,
-    /* .get_memory           = */ ggml_backend_xdna_device_get_memory,
-    /* .get_type             = */ ggml_backend_xdna_device_get_type,
-    /* .get_props            = */ ggml_backend_xdna_device_get_props,
-    /* .init_backend         = */ ggml_backend_xdna_device_init,
-    /* .get_buffer_type      = */ ggml_backend_xdna_device_get_buffer_type,
+static const struct ggml_backend_device_i ggml_backend_xdnawin_device_i = {
+    /* .get_name             = */ ggml_backend_xdnawin_device_name,
+    /* .get_description      = */ ggml_backend_xdnawin_device_description,
+    /* .get_memory           = */ ggml_backend_xdnawin_device_get_memory,
+    /* .get_type             = */ ggml_backend_xdnawin_device_get_type,
+    /* .get_props            = */ ggml_backend_xdnawin_device_get_props,
+    /* .init_backend         = */ ggml_backend_xdnawin_device_init,
+    /* .get_buffer_type      = */ ggml_backend_xdnawin_device_get_buffer_type,
     /* .get_host_buffer_type = */ NULL,
     /* .buffer_from_host_ptr = */ NULL,
-    /* .supports_op          = */ ggml_backend_xdna_device_supports_op,
-    /* .supports_buft        = */ ggml_backend_xdna_device_supports_buft,
-    /* .offload_op           = */ ggml_backend_xdna_device_offload_op,
-    /* .event_new            = */ ggml_backend_xdna_device_event_new,
-    /* .event_free           = */ ggml_backend_xdna_device_event_free,
-    /* .event_synchronize    = */ ggml_backend_xdna_device_event_synchronize,
+    /* .supports_op          = */ ggml_backend_xdnawin_device_supports_op,
+    /* .supports_buft        = */ ggml_backend_xdnawin_device_supports_buft,
+    /* .offload_op           = */ ggml_backend_xdnawin_device_offload_op,
+    /* .event_new            = */ ggml_backend_xdnawin_device_event_new,
+    /* .event_free           = */ ggml_backend_xdnawin_device_event_free,
+    /* .event_synchronize    = */ ggml_backend_xdnawin_device_event_synchronize,
 };
 
 // ---------------------------------------------------------------------------
@@ -5060,53 +5060,53 @@ static const struct ggml_backend_device_i ggml_backend_xdna_device_i = {
 
 static std::vector<ggml_backend_dev_t> xdna_devs;
 
-static const char * ggml_backend_xdna_reg_get_name(ggml_backend_reg_t reg) {
+static const char * ggml_backend_xdnawin_reg_get_name(ggml_backend_reg_t reg) {
     GGML_UNUSED(reg);
-    return "XDNA";
+    return "XDNAWIN";
 }
 
-static size_t ggml_backend_xdna_reg_get_device_count(ggml_backend_reg_t reg) {
+static size_t ggml_backend_xdnawin_reg_get_device_count(ggml_backend_reg_t reg) {
     GGML_UNUSED(reg);
     return xdna_devs.size();
 }
 
-static ggml_backend_dev_t ggml_backend_xdna_reg_get_device(ggml_backend_reg_t reg, size_t index) {
+static ggml_backend_dev_t ggml_backend_xdnawin_reg_get_device(ggml_backend_reg_t reg, size_t index) {
     GGML_UNUSED(reg);
     GGML_ASSERT(index < xdna_devs.size());
     return xdna_devs[index];
 }
 
-static void * ggml_backend_xdna_get_proc_address(ggml_backend_reg_t reg, const char * name) {
-    if (std::strcmp(name, "ggml_backend_xdna_init") == 0) {
-        return (void *) ggml_backend_xdna_init;
+static void * ggml_backend_xdnawin_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (std::strcmp(name, "ggml_backend_xdnawin_init") == 0) {
+        return (void *) ggml_backend_xdnawin_init;
     }
-    if (std::strcmp(name, "ggml_backend_xdna_set_micro_batch") == 0) {
-        return (void *) ggml_backend_xdna_set_micro_batch;
+    if (std::strcmp(name, "ggml_backend_xdnawin_set_micro_batch") == 0) {
+        return (void *) ggml_backend_xdnawin_set_micro_batch;
     }
-    if (std::strcmp(name, "ggml_backend_xdna_set_geom_mode") == 0) {
-        return (void *) ggml_backend_xdna_set_geom_mode;
+    if (std::strcmp(name, "ggml_backend_xdnawin_set_geom_mode") == 0) {
+        return (void *) ggml_backend_xdnawin_set_geom_mode;
     }
-    if (std::strcmp(name, "ggml_backend_xdna_set_mode") == 0) {
-        return (void *) ggml_backend_xdna_set_mode;
+    if (std::strcmp(name, "ggml_backend_xdnawin_set_mode") == 0) {
+        return (void *) ggml_backend_xdnawin_set_mode;
     }
-    if (std::strcmp(name, "ggml_backend_xdna_set_min_shape") == 0) {
-        return (void *) ggml_backend_xdna_set_min_shape;
+    if (std::strcmp(name, "ggml_backend_xdnawin_set_min_shape") == 0) {
+        return (void *) ggml_backend_xdnawin_set_min_shape;
     }
     return NULL;
 
     GGML_UNUSED(reg);
 }
 
-static const struct ggml_backend_reg_i ggml_backend_xdna_reg_i = {
-    /* .get_name         = */ ggml_backend_xdna_reg_get_name,
-    /* .get_device_count = */ ggml_backend_xdna_reg_get_device_count,
-    /* .get_device       = */ ggml_backend_xdna_reg_get_device,
-    /* .get_proc_address = */ ggml_backend_xdna_get_proc_address,
+static const struct ggml_backend_reg_i ggml_backend_xdnawin_reg_i = {
+    /* .get_name         = */ ggml_backend_xdnawin_reg_get_name,
+    /* .get_device_count = */ ggml_backend_xdnawin_reg_get_device_count,
+    /* .get_device       = */ ggml_backend_xdnawin_reg_get_device,
+    /* .get_proc_address = */ ggml_backend_xdnawin_get_proc_address,
 };
 
-static struct ggml_backend_reg ggml_backend_xdna_reg_s = {
+static struct ggml_backend_reg ggml_backend_xdnawin_reg_s = {
     /* .api_version = */ GGML_BACKEND_API_VERSION,
-    /* .iface       = */ ggml_backend_xdna_reg_i,
+    /* .iface       = */ ggml_backend_xdnawin_reg_i,
     /* .context     = */ NULL,
 };
 
@@ -5175,7 +5175,7 @@ static const std::string & xdna_embedded_path() {
         if (ec) {
             return {};
         }
-        root = root / "ggml-xdna" / xdna_blob_name;
+        root = root / "ggml-xdnawin" / xdna_blob_name;
         std::filesystem::create_directories(root, ec);
         if (ec) {
             return {};
@@ -5197,14 +5197,14 @@ static const std::string & xdna_embedded_path() {
 // buffer type, laying tensors out exactly as the host does inside a host-mapped
 // BO, so the staging paths below read the same bytes they read out of a CPU
 // buffer and a tensor that lands here needs no re-laying
-static void xdna_attach_device_ctx(ggml_backend_xdna_device_context * ctx, ggml_backend_dev_t dev) {
-    if (xdna_policy.mode != GGML_XDNA_MODE_DEVICE) {
+static void xdna_attach_device_ctx(ggml_backend_xdnawin_device_context * ctx, ggml_backend_dev_t dev) {
+    if (xdna_policy.mode != GGML_XDNAWIN_MODE_DEVICE) {
         return;
     }
     ctx->buft = new ggml_backend_buffer_type{
-        /* .iface   = */ ggml_backend_xdna_buffer_type_interface,
+        /* .iface   = */ ggml_backend_xdnawin_buffer_type_interface,
         /* .device  = */ dev,
-        /* .context = */ new ggml_backend_xdna_buffer_type_context{ "XDNA" },
+        /* .context = */ new ggml_backend_xdnawin_buffer_type_context{ "XDNAWIN" },
     };
 }
 
@@ -5216,22 +5216,22 @@ static ggml_backend_dev_t xdna_add_device(const char * artifact) {
     }
 
     const std::string  manifest = xdna_manifest_path(artifact);
-    struct ggml_xdna_geom geoms[XDNA_MAX_GEOMS];
+    struct ggml_xdnawin_geom geoms[XDNA_MAX_GEOMS];
     const int n = xdna_read_manifest(manifest.c_str(), geoms, XDNA_MAX_GEOMS);
     if (n == 0) {
         GGML_LOG_WARN("%s: no kernel slots in %s, the artifact has nothing to schedule\n", __func__, manifest.c_str());
         return NULL;
     }
 
-    ggml_backend_xdna_device_context * ctx = new ggml_backend_xdna_device_context();
-    ctx->name           = "XDNA";
+    ggml_backend_xdnawin_device_context * ctx = new ggml_backend_xdnawin_device_context();
+    ctx->name           = "XDNAWIN";
     ctx->description    = "AMD AI-attached NPU";
     ctx->artifact       = artifact;
     ctx->rt             = rt;
     ctx->uni_launches   = 0;
 
     for (int i = 0; i < n; ++i) {
-        ggml_backend_xdna_rt_geom r;
+        ggml_backend_xdnawin_rt_geom r;
         r.g     = geoms[i];
         r.run[0] = xdna_exec_plan(rt, geoms[i].fn);
         if (!r.run[0]) {
@@ -5252,8 +5252,8 @@ static ggml_backend_dev_t xdna_add_device(const char * artifact) {
     xdna_ring_reserve_all(ctx);
 
     ggml_backend_dev_t dev = new ggml_backend_device{
-        /* .iface   = */ ggml_backend_xdna_device_i,
-        /* .reg     = */ &ggml_backend_xdna_reg_s,
+        /* .iface   = */ ggml_backend_xdnawin_device_i,
+        /* .reg     = */ &ggml_backend_xdnawin_reg_s,
         /* .context = */ ctx,
     };
 
@@ -5270,8 +5270,8 @@ static ggml_backend_dev_t xdna_add_device(const char * artifact) {
 }
 
 static void xdna_free_device(ggml_backend_dev_t dev) {
-    ggml_backend_xdna_device_context * ctx = (ggml_backend_xdna_device_context *) dev->context;
-    for (ggml_backend_xdna_rt_geom & r : ctx->geoms) {
+    ggml_backend_xdnawin_device_context * ctx = (ggml_backend_xdnawin_device_context *) dev->context;
+    for (ggml_backend_xdnawin_rt_geom & r : ctx->geoms) {
         for (int s = 0; s < XDNA_RING_SLOTS; ++s) {
             xdna_exec_close(r.run[s]);
         }
@@ -5287,7 +5287,7 @@ static void xdna_free_device(ggml_backend_dev_t dev) {
         }
     }
     if (ctx->buft) {
-        delete (ggml_backend_xdna_buffer_type_context *) ctx->buft->context;
+        delete (ggml_backend_xdnawin_buffer_type_context *) ctx->buft->context;
         delete ctx->buft;
     }
     if (ctx->cpu_backend) {
@@ -5303,10 +5303,10 @@ static void xdna_free_device(ggml_backend_dev_t dev) {
 }
 
 // the exit hook behind xdna_atexit_guard: anything still on the device list
-// never went through ggml_backend_xdna_free, so it still owes the runtime its
+// never went through ggml_backend_xdnawin_free, so it still owes the runtime its
 // hw_context and its device. the loop is empty for apps that did free it
 // the exit hook behind xdna_atexit_guard: apps that never went through
-// ggml_backend_xdna_free (llama-cli --list-devices, llama-server on exit) still
+// ggml_backend_xdnawin_free (llama-cli --list-devices, llama-server on exit) still
 // hold the device here. do NOT release it: the xrt frees fault once the process
 // is at exit (the driver's tables are already gone), and no guard can catch that
 // across the runtime's frames. the partitions are the process's own: the OS
@@ -5314,7 +5314,7 @@ static void xdna_free_device(ggml_backend_dev_t dev) {
 // back-to-back runs show
 static void ggml_xdna_cleanup(void) {
     if (xdna_perf_on) {
-        ggml_backend_xdna_perf_report();
+        ggml_backend_xdnawin_perf_report();
     }
     for (ggml_backend_dev_t dev : xdna_devs) {
         GGML_LOG_WARN("%s: the app exited without freeing %s, its partitions stay pinned\n", __func__,
@@ -5326,49 +5326,49 @@ static void ggml_xdna_cleanup(void) {
 // public API
 // ---------------------------------------------------------------------------
 
-ggml_backend_xdna_buffer_t ggml_backend_xdna_buffer_alloc(ggml_backend_xdna_buffer_type_t buft, size_t size) {
-    return ggml_backend_xdna_buffer_type_alloc_buffer(buft, size);
+ggml_backend_xdnawin_buffer_t ggml_backend_xdnawin_buffer_alloc(ggml_backend_xdnawin_buffer_type_t buft, size_t size) {
+    return ggml_backend_xdnawin_buffer_type_alloc_buffer(buft, size);
 }
 
-ggml_backend_xdna_buffer_t ggml_backend_xdna_buffer_alloc_n(ggml_backend_xdna_buffer_type_t buft, size_t n, size_t size) {
-    return ggml_backend_xdna_buffer_type_alloc_buffer(buft, n*size);
+ggml_backend_xdnawin_buffer_t ggml_backend_xdnawin_buffer_alloc_n(ggml_backend_xdnawin_buffer_type_t buft, size_t n, size_t size) {
+    return ggml_backend_xdnawin_buffer_type_alloc_buffer(buft, n*size);
 }
 
-size_t ggml_backend_xdna_buffer_get_alignment(ggml_backend_xdna_buffer_type_t buft) {
-    return ggml_backend_xdna_buffer_type_get_alignment(buft);
+size_t ggml_backend_xdnawin_buffer_get_alignment(ggml_backend_xdnawin_buffer_type_t buft) {
+    return ggml_backend_xdnawin_buffer_type_get_alignment(buft);
 }
 
-size_t ggml_backend_xdna_buffer_get_alignment_n(ggml_backend_xdna_buffer_type_t buft, size_t n) {
-    return ggml_backend_xdna_buffer_type_get_alignment_n(buft, n);
+size_t ggml_backend_xdnawin_buffer_get_alignment_n(ggml_backend_xdnawin_buffer_type_t buft, size_t n) {
+    return ggml_backend_xdnawin_buffer_type_get_alignment_n(buft, n);
 }
 
-size_t ggml_backend_xdna_buffer_get_max_size(ggml_backend_xdna_buffer_type_t buft) {
-    return ggml_backend_xdna_buffer_type_get_max_size(buft);
+size_t ggml_backend_xdnawin_buffer_get_max_size(ggml_backend_xdnawin_buffer_type_t buft) {
+    return ggml_backend_xdnawin_buffer_type_get_max_size(buft);
 }
 
-size_t ggml_backend_xdna_buffer_get_alloc_size(ggml_backend_xdna_buffer_type_t buft, const struct ggml_tensor * tensor) {
-    return ggml_backend_xdna_buffer_type_get_alloc_size(buft, tensor);
+size_t ggml_backend_xdnawin_buffer_get_alloc_size(ggml_backend_xdnawin_buffer_type_t buft, const struct ggml_tensor * tensor) {
+    return ggml_backend_xdnawin_buffer_type_get_alloc_size(buft, tensor);
 }
 
-size_t ggml_backend_xdna_buffer_get_alloc_size_n(ggml_backend_xdna_buffer_type_t buft, size_t n, const struct ggml_tensor * tensor) {
+size_t ggml_backend_xdnawin_buffer_get_alloc_size_n(ggml_backend_xdnawin_buffer_type_t buft, size_t n, const struct ggml_tensor * tensor) {
     GGML_UNUSED(buft);
     return n * ggml_nbytes(tensor);
 }
 
-uint32_t ggml_backend_xdna_get_device_count() {
+uint32_t ggml_backend_xdnawin_get_device_count() {
     return (uint32_t) xdna_devs.size();
 }
 
-ggml_backend_xdna_device_t ggml_backend_xdna_get_device(uint32_t i) {
+ggml_backend_xdnawin_device_t ggml_backend_xdnawin_get_device(uint32_t i) {
     GGML_ASSERT(i < xdna_devs.size());
     return xdna_devs[i];
 }
 
 // one NPU per process: the index is part of the ABI, but a second device is not
 // enumerated
-ggml_backend_xdna_device_t ggml_backend_xdna_init(const char * artifact, uint32_t device) {
+ggml_backend_xdnawin_device_t ggml_backend_xdnawin_init(const char * artifact, uint32_t device) {
     GGML_UNUSED(device);
-    if (xdna_policy.mode == GGML_XDNA_MODE_OFF) {
+    if (xdna_policy.mode == GGML_XDNAWIN_MODE_OFF) {
         return NULL;    // the mode is off: no device, no hw_context
     }
     if (!artifact || !*artifact) {
@@ -5384,14 +5384,14 @@ ggml_backend_xdna_device_t ggml_backend_xdna_init(const char * artifact, uint32_
         return NULL;
     }
     for (ggml_backend_dev_t dev : xdna_devs) {
-        if (((ggml_backend_xdna_device_context *) dev->context)->artifact == artifact) {
+        if (((ggml_backend_xdnawin_device_context *) dev->context)->artifact == artifact) {
             return dev;
         }
     }
     return xdna_add_device(artifact);
 }
 
-void ggml_backend_xdna_free(ggml_backend_xdna_device_t device) {
+void ggml_backend_xdnawin_free(ggml_backend_xdnawin_device_t device) {
     if (!device) {
         return;
     }
@@ -5404,21 +5404,21 @@ void ggml_backend_xdna_free(ggml_backend_xdna_device_t device) {
     xdna_free_device(device);
 }
 
-ggml_backend_xdna_buffer_type_t ggml_backend_xdna_get_buffer_type(ggml_backend_xdna_device_t device) {
+ggml_backend_xdnawin_buffer_type_t ggml_backend_xdnawin_get_buffer_type(ggml_backend_xdnawin_device_t device) {
     if (!device) {
         return NULL;
     }
-    return ggml_backend_xdna_device_get_buffer_type(device);
+    return ggml_backend_xdnawin_device_get_buffer_type(device);
 }
 
-void ggml_backend_xdna_set_micro_batch(const int * sizes, int n) {
+void ggml_backend_xdnawin_set_micro_batch(const int * sizes, int n) {
     if (n < 0) {
         n = 0;
     }
     xdna_policy.micro.assign(sizes, sizes + n);
 }
 
-void ggml_backend_xdna_set_geom_mode(bool exact_only, float max_pad_waste, int min_tokens) {
+void ggml_backend_xdnawin_set_geom_mode(bool exact_only, float max_pad_waste, int min_tokens) {
     xdna_policy.exact_only = exact_only;
     if (max_pad_waste >= 1.0f) {
         xdna_policy.max_pad_waste = max_pad_waste;
@@ -5428,10 +5428,10 @@ void ggml_backend_xdna_set_geom_mode(bool exact_only, float max_pad_waste, int m
     }
 }
 
-void ggml_backend_xdna_set_mode(enum ggml_xdna_mode mode) {
+void ggml_backend_xdnawin_set_mode(enum ggml_xdnawin_mode mode) {
     xdna_policy.mode = mode;
     // do NOT free the devices here. the registry registers this backend by calling
-    // ggml_backend_xdna_reg() and snapshots the device pointer into its own device
+    // ggml_backend_xdnawin_reg() and snapshots the device pointer into its own device
     // list at that moment, before --xdna-mode is parsed. freeing the device would
     // leave a dangling pointer there, and the next props / --list-devices / --fit /
     // scheduler query would fault. the mode is a policy switch the device callbacks
@@ -5440,7 +5440,7 @@ void ggml_backend_xdna_set_mode(enum ggml_xdna_mode mode) {
 }
 
 // the soft floors are clamped at 1: a zero floor would claim every node
-void ggml_backend_xdna_set_min_shape(int min_m, int min_n, int min_k) {
+void ggml_backend_xdnawin_set_min_shape(int min_m, int min_n, int min_k) {
     xdna_policy.min_m = std::max(1, min_m);
     xdna_policy.min_n = std::max(1, min_n);
     xdna_policy.min_k = std::max(1, min_k);
@@ -5449,9 +5449,9 @@ void ggml_backend_xdna_set_min_shape(int min_m, int min_n, int min_k) {
 
 // padded rows make the cost of the static geometry visible: the NPU only wins when
 // the submissions are wide enough to amortize the per-command driver tax
-void ggml_backend_xdna_perf_report() {
+void ggml_backend_xdnawin_perf_report() {
     for (ggml_backend_dev_t dev : xdna_devs) {
-        ggml_backend_xdna_device_context * ctx = (ggml_backend_xdna_device_context *) dev->context;
+        ggml_backend_xdnawin_device_context * ctx = (ggml_backend_xdnawin_device_context *) dev->context;
         if (ctx->rows == 0) {
             continue;
         }
@@ -5479,8 +5479,8 @@ void ggml_backend_xdna_perf_report() {
 // names another artifact; without either, and when the cache could not be
 // written, the registry is empty and the backend claims nothing, which is
 // the intended host-stub behaviour
-ggml_backend_reg_t ggml_backend_xdna_reg() {
-    if (xdna_devs.empty() && xdna_policy.mode == GGML_XDNA_MODE_OFF) {
+ggml_backend_reg_t ggml_backend_xdnawin_reg() {
+    if (xdna_devs.empty() && xdna_policy.mode == GGML_XDNAWIN_MODE_OFF) {
         return NULL;    // the mode is off: the registry stays empty
     }
     if (xdna_devs.empty()) {
@@ -5507,9 +5507,9 @@ ggml_backend_reg_t ggml_backend_xdna_reg() {
     if (xdna_devs.empty()) {
         return NULL;
     }
-    return &ggml_backend_xdna_reg_s;
+    return &ggml_backend_xdnawin_reg_s;
 }
 
-GGML_BACKEND_DL_IMPL(ggml_backend_xdna_reg)
+GGML_BACKEND_DL_IMPL(ggml_backend_xdnawin_reg)
 
 

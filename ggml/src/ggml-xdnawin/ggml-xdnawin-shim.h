@@ -1,5 +1,5 @@
 //
-// ggml-xdna facade: the two NPU execution engines and the OS driver query.
+// ggml-xdnawin facade: the two NPU execution engines and the OS driver query.
 //
 //   GGML_XDNA_HAVE_SDK_XRT  XDNA1 engine: the XRT user space runtime (open-xdna,
 //                           Phoenix / npu1). Entry points are the extern "C" xrt*
@@ -8,7 +8,7 @@
 //                           (xaiengine.h, Strix / npu2 and later).
 //
 // Both contracts are embedded here, so this tree builds with no vendor include
-// path and no SDK on the link line. ggml-xdna.cpp resolves the functions by name
+// path and no SDK on the link line. ggml-xdnawin.cpp resolves the functions by name
 // out of the shared library the driver ships, at launch. Define
 // GGML_XDNA_VENDOR_HEADERS to take the types below from the vendor headers
 // instead (that needs an include path and is off by default).
@@ -386,7 +386,7 @@ struct xdna_run_rt {
 // the facade the backend body calls
 // ---------------------------------------------------------------------------
 
-// these are defined by ggml-xdna.cpp, so they carry C++ linkage: the shim is a
+// these are defined by ggml-xdnawin.cpp, so they carry C++ linkage: the shim is a
 // contract for that one translation unit, not an ABI another TU links against
 
 // load an AOT artifact (xclbin for XDNA1, xmlc + sidecar for XDNA2); NULL when

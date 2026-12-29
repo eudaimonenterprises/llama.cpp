@@ -1,5 +1,5 @@
 //
-// ggml-xdna-exec: the execution core. one implementation of the codec (L2) and
+// ggml-xdnawin-exec: the execution core. one implementation of the codec (L2) and
 // the submission path (L3), used by the one deployment target this backend has:
 //
 //   inline:  ggml_backend_xdna_graph_compute calls these with pointers straight
@@ -35,7 +35,7 @@
 #include <string>
 #include <vector>
 
-#include "ggml-xdna-shim.h"
+#include "ggml-xdnawin-shim.h"
 
 // ---------------------------------------------------------------------------
 // dynamic loader: the vendor entry points are looked up at launch, so the link
@@ -43,7 +43,7 @@
 // ---------------------------------------------------------------------------
 
 // the handles the facade hands to the callers (xdna_bo_rt, xdna_run_rt) are
-// declared in ggml-xdna-shim.h: it is the contract both engines and both
+// declared in ggml-xdnawin-shim.h: it is the contract both engines and both
 // deployment targets share, so the layouts are never written twice.
 
 // ---------------------------------------------------------------------------
@@ -110,7 +110,7 @@ int xdna_ing_stage(void * bo_in, void * bo_out, uint8_t * pack, int N, int K,
 
 // ---------------------------------------------------------------------------
 // L3: the submission path. the driver calls the facade in
-// ggml-xdna-shim.h: xdna_context opens the one persistent device context,
+// ggml-xdnawin-shim.h: xdna_context opens the one persistent device context,
 // xdna_run plans one submission slot per kernel, xdna_exec enqueues it,
 // xdna_wait blocks on it and xdna_d2h moves the result home under the stamp
 // rule. The inline path reaches the engine through those same names, so
@@ -142,7 +142,7 @@ int xdna_ing_stage(void * bo_in, void * bo_out, uint8_t * pack, int N, int K,
 // ---------------------------------------------------------------------------
 // L4: the lifecycle. the driver drives the NPU through these five
 // names. each is a thin forwarder over the facade in
-// ggml-xdna-shim.h: no handle layout, no engine branch and no argument position
+// ggml-xdnawin-shim.h: no handle layout, no engine branch and no argument position
 // appears on either side of the seam.
 // ---------------------------------------------------------------------------
 

@@ -31,7 +31,7 @@
 // run it on an AI-attached machine. off the hardware the backend registers no
 // device and the test skips itself.
 //
-// the accel run does not call ggml_backend_xdna_free: its closing set_mode(OFF)
+// the accel run does not call ggml_backend_xdnawin_free: its closing set_mode(OFF)
 // call releases the device, and a test that never reaches it leaves the device to
 // the atexit hook in ggml-xdna.cpp, which is what releases the hw_context and the
 // device at process exit. the device pass frees its device by hand, so its
@@ -41,7 +41,7 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
-#include "ggml-xdna.h"
+#include "ggml-xdnawin.h"
 
 #include <cmath>
 #include <cstdio>
@@ -58,8 +58,8 @@ static const int T = 64;   // tokens: the policy floor, two chunks of the slot's
 // band requantization the staging feeds the packet must still track a direct
 // fp32 matmul within the requantization error. runs on any machine
 static int xdna_test_offline() {
-    ggml_backend_xdna_set_mode(GGML_XDNA_MODE_OFF);
-    if (ggml_backend_xdna_init(nullptr, 0)) {
+    ggml_backend_xdnawin_set_mode(GGML_XDNAWIN_MODE_OFF);
+    if (ggml_backend_xdnawin_init(nullptr, 0)) {
         std::printf("FAIL: the off mode still opened an XDNA device\n");
         return 1;
     }
@@ -68,12 +68,12 @@ static int xdna_test_offline() {
     // --xdna-mode device on a machine with no NPU opens nothing either: the mode
     // changes what the device is, not whether one exists. on the hardware the
     // gate then checks the device is presented as a compute device of its own
-    ggml_backend_xdna_set_mode(GGML_XDNA_MODE_DEVICE);
-    ggml_backend_xdna_device_t dev_device = ggml_backend_xdna_init(nullptr, 0);
+    ggml_backend_xdnawin_set_mode(GGML_XDNAWIN_MODE_DEVICE);
+    ggml_backend_xdnawin_device_t dev_device = ggml_backend_xdnawin_init(nullptr, 0);
     if (!dev_device) {
         std::printf("--xdna-mode device off the hardware: no device, no hw_context\n");
     } else if (ggml_backend_dev_type(dev_device) != GGML_BACKEND_DEVICE_TYPE_IGPU
-        || std::strcmp(ggml_backend_dev_name(dev_device), "XDNA") != 0) {
+        || std::strcmp(ggml_backend_dev_name(dev_device), "XDNAWIN") != 0) {
         std::printf("FAIL: --xdna-mode device did not present an XDNA compute device\n");
         return 1;
     } else {
@@ -82,7 +82,7 @@ static int xdna_test_offline() {
     // the gate owns the device it opened on an AI-attached machine: it goes back
     // through the public free here, so the exit hook has nothing left to tear down
     if (dev_device) {
-        ggml_backend_xdna_free(dev_device);
+        ggml_backend_xdnawin_free(dev_device);
     }
 
     const struct ggml_type_traits * q8 = ggml_get_type_traits(GGML_TYPE_Q8_0);
@@ -237,7 +237,7 @@ int main(int argc, char ** argv) {
     // the device carries, in the same graph, so the scheduler never splits it
     // across devices. the mode is read when the device is created and the runtime
     // keeps one context per process, so this pass ends the run
-    ggml_backend_xdna_set_mode(GGML_XDNA_MODE_DEVICE);
+    ggml_backend_xdnawin_set_mode(GGML_XDNAWIN_MODE_DEVICE);
     if (device_mode) {
         enum ggml_status std_d = GGML_STATUS_FAILED;
         size_t   missing_d = 0;
@@ -247,7 +247,7 @@ int main(int argc, char ** argv) {
         size_t   off_g     = 0;
         double   worst_g   = 0.0;
 
-        ggml_backend_xdna_device_t dev_d = ggml_backend_xdna_init(artifact, 0);
+        ggml_backend_xdnawin_device_t dev_d = ggml_backend_xdnawin_init(artifact, 0);
         if (!dev_d) {
             std::printf("SKIP: no XDNA device for --xdna-mode device\n");
             std_d = GGML_STATUS_SUCCESS;
@@ -261,7 +261,7 @@ int main(int argc, char ** argv) {
                 return 1;
             }
 
-            ggml_backend_buffer_type_t buft_d = ggml_backend_xdna_get_buffer_type(dev_d);
+            ggml_backend_buffer_type_t buft_d = ggml_backend_xdnawin_get_buffer_type(dev_d);
             if (!buft_d || !ggml_backend_dev_supports_buft(dev_d, buft_d)) {
                 std::printf("FAIL: the device-mode device has no buffer type of its own\n");
                 return 1;
@@ -450,7 +450,7 @@ int main(int argc, char ** argv) {
             xdna_check_pass((const float *) s_d->data, ref_s, (size_t) N * T, missing_g, off_g, worst_g);
             std::printf("device mode, ADD after the NPU node: elements: %d, unwritten: %zu, outside tolerance: %zu, worst abs err: %.6f\n",
                         N * T, missing_g, off_g, worst_g);
-            ggml_backend_xdna_perf_report();
+            ggml_backend_xdnawin_perf_report();
 
             ggml_backend_free(backend_d);
             ggml_backend_buffer_free(buf_hd);
@@ -461,7 +461,7 @@ int main(int argc, char ** argv) {
 
         // the device goes back through the public free, which takes its rings,
         // its buffer type and its host runner down with it
-        ggml_backend_xdna_free(dev_d);
+        ggml_backend_xdnawin_free(dev_d);
 
         if (std_d != GGML_STATUS_SUCCESS || missing_d != 0 || off_d != 0
             || missing_g != 0 || off_g != 0) {
@@ -472,15 +472,15 @@ int main(int argc, char ** argv) {
         return 0;
     }
 
-    ggml_backend_xdna_set_mode(GGML_XDNA_MODE_ACCEL);
+    ggml_backend_xdnawin_set_mode(GGML_XDNAWIN_MODE_ACCEL);
 
-    ggml_backend_xdna_device_t dev = ggml_backend_xdna_init(artifact, 0);
+    ggml_backend_xdnawin_device_t dev = ggml_backend_xdnawin_init(artifact, 0);
     if (!dev) {
         std::printf("SKIP: no XDNA device (no NPU, no runtime, or no artifact)\n");
         return 0;
     }
 
-    ggml_backend_buffer_type_t buft = ggml_backend_xdna_get_buffer_type(dev);
+    ggml_backend_buffer_type_t buft = ggml_backend_xdnawin_get_buffer_type(dev);
 
     enum ggml_status st     = GGML_STATUS_FAILED;
     enum ggml_status st2    = GGML_STATUS_FAILED;
@@ -619,7 +619,7 @@ int main(int argc, char ** argv) {
                 std::printf("FAIL: the default floors accepted the K=%d T=32 node\n", K);
                 return 1;
             }
-            ggml_backend_xdna_set_min_shape(1, 32, 64);
+            ggml_backend_xdnawin_set_min_shape(1, 32, 64);
             if (!ggml_backend_dev_supports_op(dev, y_c)) {
                 std::printf("FAIL: set_min_shape(1, 32, 64) still declined the node\n");
                 return 1;
@@ -721,7 +721,7 @@ int main(int argc, char ** argv) {
         xdna_check_pass(got, ref, (size_t) N * T, missing2, off2, worst2);
         std::printf("pass 2 (the sidecar is copied): elements: %d, unwritten: %zu, outside tolerance: %zu, worst abs err: %.6f\n",
                     N * T, missing2, off2, worst2);
-        ggml_backend_xdna_perf_report();
+        ggml_backend_xdnawin_perf_report();
 
         // the min_m floor at 1 also claims a single-token node: one submission,
         // one live row, the rest of the band stays zero
@@ -1440,7 +1440,7 @@ int main(int argc, char ** argv) {
             xdna_check_pass((const float *) ys->data, refs, y_elems, missing5, off5, worst5);
             std::printf("MUL_MAT_ID per-slot src1 [K, S]: elements: %d, unwritten: %zu, outside tolerance: %zu, worst abs err: %.6f\n",
                         (int) y_elems, missing5, off5, worst5);
-            ggml_backend_xdna_perf_report();
+            ggml_backend_xdnawin_perf_report();
 
             ggml_backend_buffer_free(buf_h3);
             ggml_free(ctx_h3);
@@ -1456,8 +1456,8 @@ int main(int argc, char ** argv) {
     }
 
     // the off mode takes any device that is still up down and opens nothing
-    ggml_backend_xdna_set_mode(GGML_XDNA_MODE_OFF);
-    if (ggml_backend_xdna_init(nullptr, 0)) {
+    ggml_backend_xdnawin_set_mode(GGML_XDNAWIN_MODE_OFF);
+    if (ggml_backend_xdnawin_init(nullptr, 0)) {
         std::printf("FAIL: the off mode still opened an XDNA device\n");
         return 1;
     }
