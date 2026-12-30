@@ -303,8 +303,13 @@ static void xdna_build_uni_w(ggml_backend_xdnawin_uni_w & e, const ggml_tensor *
 // device torn down. the SDK only carries these names in its apiset contract
 // header, which windows.h does not pull in, so they are declared here
 #ifdef _WIN32
+// the SDK build path pulls timeapi.h in through the vendor headers, so these
+// are only hand declared on the dlopen path, where windows.h is present but
+// timeapi.h is not
+#ifndef GGML_XDNA_USE_SDK
 extern "C" DWORD timeBeginPeriod(DWORD uPeriod);
 extern "C" DWORD timeEndPeriod(DWORD uPeriod);
+#endif
 
 static std::atomic<bool> xdna_timer_1ms{false};
 
@@ -564,12 +569,15 @@ int xdna_engine_of(void * ctx) {
 
 #ifdef GGML_XDNA_HAVE_SDK_XRT
 
-// the entry points resolved out of xrt_coreutil.dll. the flat C API is not
-// usable on the Windows XDNA1 runtime: xrtDeviceLoadXclbinFile and its
+// the dlopen entry points resolved out of xrt_coreutil.dll. the flat C API is
+// not usable on the Windows XDNA1 runtime: xrtDeviceLoadXclbinFile and its
 // siblings all return -1 and the UUID reads as zero (XDNA1_NOTES section 1).
 // The same DLL exports the C++ members those wrappers call, so the engine
 // drives those directly. xrt_coreutil.dll is the only library loaded: it
 // imports the C runtime and itself, and System32 ships no xrt_core.dll at all.
+// The SDK build path links xrt_coreutil.lib and calls the C++ members directly,
+// so none of this is compiled in when GGML_XDNA_USE_SDK is set.
+#ifndef GGML_XDNA_USE_SDK
 struct xdna_xrt_api {
     void * (* device_new)(void *, unsigned int);
     void * (* xclbin_new)(void *, const std::string &);
@@ -595,6 +603,7 @@ struct xdna_xrt_api {
     void   (* del_hw_context)(void *);
     void   (* del_device)(void *);
 };
+#endif // !GGML_XDNA_USE_SDK
 
 // XRT throws out of its ctors (bad_alloc on an overload it cannot serve) and
 // faults inside the driver on a wrong guess; neither may cross into ggml
@@ -654,12 +663,15 @@ static bool xdna_guarded(const char * label, std::function<void (void)> fn) {
 // separately, as the ctor is free to return an address of its own. the block
 // is zeroed: the probes show a dirty buffer leaves the hw_context's uuid
 // lookup a different, throwing path in the kernel ctor
+#ifndef GGML_XDNA_USE_SDK
 static void * xdna_xrt_obj(void) {
     unsigned char * p = (unsigned char *) operator new(4096);
     std::memset(p, 0, 4096);
     return p;
 }
+#endif // !GGML_XDNA_USE_SDK
 
+#ifndef GGML_XDNA_USE_SDK
 static bool xdna_bind_xrt(xdna_xrt_api & f, void * lib) {
     void * sym = NULL;
     bool ok = true;
@@ -701,6 +713,7 @@ static bool xdna_bind_xrt(xdna_xrt_api & f, void * lib) {
 #undef XDNA_XRT_BIND
     return ok;
 }
+#endif // !GGML_XDNA_USE_SDK
 
 
 // one device, one xclbin and one hw_context per process: the runtime keeps a
@@ -748,9 +761,17 @@ static void xdna_atexit_guard(void) {
 }
 
 // resolve the XDNA1 runtime once per process
+#ifndef GGML_XDNA_USE_SDK
 static xdna_xrt_api f_xrt = {};
+#endif // !GGML_XDNA_USE_SDK
 
 static bool xdna_xrt_ready(void) {
+#ifdef GGML_XDNA_USE_SDK
+    // the SDK build path links xrt_coreutil.lib, so the entry points resolve at
+    // load time; there is nothing to load or bind at run time
+    xdna_atexit_guard();
+    return true;
+#else
     static bool tried = false;
     static bool ready = false;
 
@@ -767,6 +788,7 @@ static bool xdna_xrt_ready(void) {
         }
     }
     return ready;
+#endif
 }
 
 // the PS kernel is a fixed interpreter: its program is data next to the
@@ -793,6 +815,16 @@ static std::vector<uint8_t> xdna_read_bytes(const std::string & path) {
 // has no exported destructor (dumpbin shows ??1xclbin is not among the DLL's
 // exports), so its handle is all the runtime can be asked to give back
 static void xdna_xrt_abort(void * & device, void * & hw_context) {
+#ifdef GGML_XDNA_USE_SDK
+    if (hw_context) {
+        delete (xrt::hw_context *) hw_context;
+        hw_context = NULL;
+    }
+    if (device) {
+        delete (xrt::device *) device;
+        device = NULL;
+    }
+#else
     if (hw_context) {
         f_xrt.del_hw_context(hw_context);
         hw_context = NULL;
@@ -801,6 +833,7 @@ static void xdna_xrt_abort(void * & device, void * & hw_context) {
         f_xrt.del_device(device);
         device = NULL;
     }
+#endif
 }
 
 static bool xdna_xrt_context(const char * artifact, void ** out) {
@@ -821,32 +854,65 @@ static bool xdna_xrt_context(const char * artifact, void ** out) {
     g_xrt_ctx_done = true;
 
     void * dev = NULL;
+    void * xcl = NULL;
+    void * uuid = NULL;
     void * ctx = NULL;
-    xdna_guarded("device ctor", [&]() { dev = f_xrt.device_new(xdna_xrt_obj(), 0u); });
+    xdna_guarded("device ctor", [&]() {
+#ifdef GGML_XDNA_USE_SDK
+        dev = new xrt::device(0u);
+#else
+        dev = f_xrt.device_new(xdna_xrt_obj(), 0u);
+#endif
+    });
     if (!dev) {
         GGML_LOG_WARN("%s: no XDNA1 device for %s\n", __func__, artifact);
         return false;
     }
 
-    void * xcl = NULL;
-    xdna_guarded("xclbin ctor", [&]() { xcl = f_xrt.xclbin_new(xdna_xrt_obj(), std::string(artifact)); });
+    xdna_guarded("xclbin ctor", [&]() {
+#ifdef GGML_XDNA_USE_SDK
+        xcl = new xrt::xclbin(std::string(artifact));
+#else
+        xcl = f_xrt.xclbin_new(xdna_xrt_obj(), std::string(artifact));
+#endif
+    });
     if (!xcl) {
         GGML_LOG_WARN("%s: the xclbin %s did not load\n", __func__, artifact);
         xdna_xrt_abort(dev, ctx);
         return false;
     }
 
-    void * uuid = NULL;
-    xdna_guarded("xclbin get_uuid", [&]() { uuid = f_xrt.xclbin_get_uuid(xcl, xdna_xrt_obj()); });
+    xdna_guarded("xclbin get_uuid", [&]() {
+#ifdef GGML_XDNA_USE_SDK
+        uuid = new xrt::uuid(((xrt::xclbin *) xcl)->get_uuid());
+#else
+        uuid = f_xrt.xclbin_get_uuid(xcl, xdna_xrt_obj());
+#endif
+    });
     if (!uuid) {
         GGML_LOG_WARN("%s: the xclbin %s has no uuid to bind\n", __func__, artifact);
         xdna_xrt_abort(dev, ctx);
         return false;
     }
-    xdna_guarded("device register_xclbin", [&]() { f_xrt.device_register(dev, uuid, xcl); });
+    xdna_guarded("device register_xclbin", [&]() {
+#ifdef GGML_XDNA_USE_SDK
+        ((xrt::device *) dev)->register_xclbin(*((xrt::xclbin *) xcl));
+#else
+        f_xrt.device_register(dev, uuid, xcl);
+#endif
+    });
 
-    // access mode 17: 18 and 19 fault inside the driver (XDNA1_NOTES section 1)
-    xdna_guarded("hw_context ctor", [&]() { ctx = f_xrt.hw_context_new(xdna_xrt_obj(), dev, uuid, XDNA_XRT_ACCESS_MODE); });
+    // access mode 17: 18 and 19 fault inside the driver (XDNA1_NOTES section 1).
+    // the SDK access_mode enum documents only 0 and 1, so the runtime-required
+    // value is cast through the enum's uint8_t underlying type
+    xdna_guarded("hw_context ctor", [&]() {
+#ifdef GGML_XDNA_USE_SDK
+        ctx = new xrt::hw_context(*((xrt::device *) dev), *((xrt::uuid *) uuid),
+                                  static_cast<xrt::hw_context::access_mode>(XDNA_XRT_ACCESS_MODE));
+#else
+        ctx = f_xrt.hw_context_new(xdna_xrt_obj(), dev, uuid, XDNA_XRT_ACCESS_MODE);
+#endif
+    });
     if (!ctx) {
         GGML_LOG_WARN("%s: no hw_context for %s\n", __func__, artifact);
         xdna_xrt_abort(dev, ctx);
@@ -880,10 +946,15 @@ static bool xdna_xrt_new_bo(void * ctx, size_t size, xdna_bo_rt * out) {
     if (!r || !r->device) {
         return false;
     }
-    xrtBufferHandle bo = NULL;
+    void * bo = NULL;
     xdna_guarded("bo ctor", [&]() {
-        bo = (xrtBufferHandle) f_xrt.bo_new_dev(xdna_xrt_obj(), r->device,
-                                                (unsigned long long) size, XRT_BO_FLAGS_HOST_ONLY, 0);
+#ifdef GGML_XDNA_USE_SDK
+        bo = new xrt::bo(*((xrt::device *) r->device), size, xrt::bo::flags::host_only,
+                         (xrt::memory_group) 0);
+#else
+        bo = f_xrt.bo_new_dev(xdna_xrt_obj(), r->device,
+                              (unsigned long long) size, XRT_BO_FLAGS_HOST_ONLY, 0);
+#endif
     });
     if (!bo) {
         return false;
@@ -897,10 +968,20 @@ static bool xdna_xrt_new_bo(void * ctx, size_t size, xdna_bo_rt * out) {
     out->stamp    = 0;
 
     // a faulted map leaves the partition behind unless the handle is released
-    xdna_guarded("bo map", [&]() { out->host = f_xrt.bo_map(bo); });
+    xdna_guarded("bo map", [&]() {
+#ifdef GGML_XDNA_USE_SDK
+        out->host = ((xrt::bo *) bo)->map();
+#else
+        out->host = f_xrt.bo_map(bo);
+#endif
+    });
     if (!out->host) {
         GGML_LOG_WARN("%s: XDNA1 bo_map faulted, releasing the BO\n", __func__);
+#ifdef GGML_XDNA_USE_SDK
+        delete (xrt::bo *) bo;
+#else
         f_xrt.del_bo(bo);
+#endif
         return false;
     }
     return true;
@@ -927,6 +1008,79 @@ static bool xdna_xrt_new_run(void * ctx, const char * fn, xdna_run_rt * out) {
     if (!r || !r->hw_context || r->insts.empty()) {
         return false;
     }
+#ifdef GGML_XDNA_USE_SDK
+    xrt::kernel * k = NULL;
+    xdna_guarded("kernel ctor", [&]() {
+        k = new xrt::kernel(*((xrt::hw_context *) r->hw_context), std::string(fn));
+    });
+    if (!k) {
+        return false;
+    }
+
+    // the instruction BO lives in the kernel's own memory group (group 1, SRAM)
+    // and needs the hw_context ctor: the device overload throws bad_alloc there
+    const int gid = k->group_id(XDNA_ARG_INSTR) & 0xffff;
+    if (gid == 0 || gid == 0xffff) {
+        GGML_LOG_WARN("%s: kernel %s has no memory group for its instruction BO\n", __func__, fn);
+        delete k;
+        return false;
+    }
+    xrt::bo * bi = NULL;
+    xdna_guarded("instr bo ctor", [&]() {
+        bi = new xrt::bo(*((xrt::hw_context *) r->hw_context), r->insts.size(),
+                         xrt::bo::flags::cacheable, (xrt::memory_group) gid);
+    });
+    if (!bi) {
+        delete k;
+        return false;
+    }
+
+    r->instr.emplace_back();
+    xdna_bo_rt & bi_rt = r->instr.back();
+    bi_rt.engine = 1;
+    bi_rt.kind   = 0;
+    bi_rt.handle = bi;
+    xdna_guarded("instr bo map", [&]() { bi_rt.host = bi->map(); });
+    bi_rt.size   = r->insts.size();
+    bi_rt.stamp  = 0;
+    if (!bi_rt.host) {
+        delete bi;
+        delete k;
+        r->instr.pop_back();
+        return false;
+    }
+    std::memcpy(bi_rt.host, r->insts.data(), r->insts.size());
+    bi->sync(XCL_BO_SYNC_BO_TO_DEVICE, r->insts.size(), 0);
+
+    xrt::run * run = NULL;
+    xdna_guarded("run ctor", [&]() { run = new xrt::run(*k); });
+    if (!run) {
+        delete bi;
+        delete k;
+        r->instr.pop_back();
+        return false;
+    }
+
+    // the scalars the PS kernel takes have no BO of their own: the SDK binds
+    // their bytes once per slot (XDNA1_NOTES section 3)
+    const uint64_t opcode = 3;
+    const uint32_t ninstr = (uint32_t) r->insts.size();
+    xdna_guarded("bind opcode", [&]() { run->set_arg(XDNA_ARG_OPCODE, opcode); });
+    xdna_guarded("bind ninstr", [&]() { run->set_arg(XDNA_ARG_NINSTR, ninstr); });
+
+    out->engine = 1;
+    out->kind   = 1;
+    out->handle = run;
+    out->aux    = k;
+    out->budget = 0;
+    out->used   = 0;
+    out->queued = xdna_xrt_autostart_ok() ? 0 : -1;
+    std::memset(out->fn, 0, sizeof(out->fn));
+    std::snprintf(out->fn, sizeof(out->fn), "%s", fn);
+    out->args.assign(XDNA_ARG_OUT + 1, NULL);
+    out->args[XDNA_ARG_INSTR] = &bi_rt;
+    return true;
+#else
     xrtKernelHandle k = NULL;
     xdna_guarded("kernel ctor", [&]() {
         k = (xrtKernelHandle) f_xrt.kernel_new(xdna_xrt_obj(), r->hw_context, std::string(fn));
@@ -998,6 +1152,7 @@ static bool xdna_xrt_new_run(void * ctx, const char * fn, xdna_run_rt * out) {
     out->args.assign(XDNA_ARG_OUT + 1, NULL);
     out->args[XDNA_ARG_INSTR] = &bi_rt;
     return true;
+#endif
 }
 
 // the universal artifact streams one packet per column in a launch. a node
@@ -1083,9 +1238,15 @@ static int xdna_xrt_set_fold(xdna_run_rt * run, int M) {
     }
     xdna_trace("set_fold %p: repoint instr BO to fold M %d", (void *) run->handle, M);
     std::memcpy(bi->host, insts.data(), insts.size());
+#ifdef GGML_XDNA_USE_SDK
+    xdna_guarded("instr bo resync", [&]() { ((xrt::bo *) bi->handle)->sync(XCL_BO_SYNC_BO_TO_DEVICE, insts.size(), 0); });
+    const uint32_t ninstr = (uint32_t) insts.size();
+    xdna_guarded("bind ninstr", [&]() { ((xrt::run *) run->handle)->set_arg(XDNA_ARG_NINSTR, ninstr); });
+#else
     xdna_guarded("instr bo resync", [&]() { f_xrt.bo_sync(bi->handle, 0, (unsigned long long) insts.size(), 0ull); });
     const uint32_t ninstr = (uint32_t) insts.size();
     xdna_guarded("bind ninstr", [&]() { f_xrt.run_set_scalar(run->handle, XDNA_ARG_NINSTR, &ninstr, sizeof(ninstr)); });
+#endif
     return 0;
 }
 
@@ -1095,7 +1256,11 @@ static void xdna_xrt_h2d(const xdna_bo_rt * bo, const void * src, size_t off, si
         return;
     }
     std::memcpy((char *) bo->host + off, src, size);
+#ifdef GGML_XDNA_USE_SDK
+    xdna_guarded("bo h2d", [&]() { ((xrt::bo *) bo->handle)->sync(XCL_BO_SYNC_BO_TO_DEVICE, size, off); });
+#else
     xdna_guarded("bo h2d", [&]() { f_xrt.bo_sync(bo->handle, 0, (unsigned long long) size, (unsigned long long) off); });
+#endif
 }
 
 // the window the stamp rule watches: the bounded prefix the host set for this
@@ -1180,7 +1345,11 @@ static void xdna_xrt_d2h(const xdna_bo_rt * bo, void * dst, size_t off, size_t s
     }
     for (int round = 0;;) {
         const auto t_bs = std::chrono::steady_clock::now();
+#ifdef GGML_XDNA_USE_SDK
+        xdna_guarded("bo d2h", [&]() { ((xrt::bo *) bo->handle)->sync(XCL_BO_SYNC_BO_FROM_DEVICE, size, off); });
+#else
         xdna_guarded("bo d2h", [&]() { f_xrt.bo_sync(bo->handle, 1, (unsigned long long) size, (unsigned long long) off); });
+#endif
         xdna_trace("d2h %p: bo_sync %lld ms round %d size %zu", (void *) bo,
                    (long long) std::chrono::duration_cast<std::chrono::milliseconds>(
                        std::chrono::steady_clock::now() - t_bs).count(), round, size);
@@ -1206,6 +1375,47 @@ static int xdna_xrt_rearm(xdna_run_rt * run) {
     if (!run->aux || !g_xrt_ctx.hw_context || run->fn[0] == '\0') {
         return -1;
     }
+#ifdef GGML_XDNA_USE_SDK
+    if (run->handle) {
+        delete (xrt::run *) run->handle;
+        run->handle = NULL;
+    }
+    delete (xrt::kernel *) run->aux;
+    run->aux = NULL;
+
+    xrt::kernel * k = NULL;
+    xdna_guarded("kernel rector", [&]() {
+        k = new xrt::kernel(*((xrt::hw_context *) g_xrt_ctx.hw_context), std::string(run->fn));
+    });
+    if (!k) {
+        return -1;
+    }
+    run->aux = k;
+
+    xrt::run * h = NULL;
+    xdna_guarded("run rector", [&]() { h = new xrt::run(*k); });
+    if (!h) {
+        delete k;
+        run->aux = NULL;
+        return -1;
+    }
+    run->handle = h;
+
+    // a fresh handle carries no bindings: the slot's BOs and its two scalars
+    // have to be re-applied before the handle can take a launch
+    const xdna_bo_rt * bi = (const xdna_bo_rt *) run->args[XDNA_ARG_INSTR];
+    const uint64_t opcode = 3;
+    const uint32_t ninstr = (uint32_t) (bi ? bi->size : 0);
+    xdna_guarded("bind opcode", [&]() { h->set_arg(XDNA_ARG_OPCODE, opcode); });
+    xdna_guarded("bind ninstr", [&]() { h->set_arg(XDNA_ARG_NINSTR, ninstr); });
+    for (size_t i = 0; i < run->args.size(); ++i) {
+        xdna_bo_rt * bo = (xdna_bo_rt *) run->args[i];
+        if (bo && bo->handle) {
+            h->set_arg((unsigned) i, *((xrt::bo *) bo->handle));
+        }
+    }
+    return 0;
+#else
     if (run->handle) {
         f_xrt.del_run(run->handle);
         run->handle = NULL;
@@ -1245,6 +1455,7 @@ static int xdna_xrt_rearm(xdna_run_rt * run) {
         }
     }
     return 0;
+#endif
 }
 
 // stamp the output, re-point the slot's BOs and enqueue. the slot's handles are
@@ -1276,12 +1487,24 @@ static int xdna_xrt_exec(xdna_run_rt * run) {
             for (size_t j = 0; j < span / 4; ++j) {
                 w[j] = XDNA_OUT_STAMP;
             }
+#ifdef GGML_XDNA_USE_SDK
+            ((xrt::bo *) bo->handle)->sync(XCL_BO_SYNC_BO_TO_DEVICE, span, 0);
+#else
             f_xrt.bo_sync(bo->handle, 0, (unsigned long long) span, 0ull);
+#endif
         }
         if (live) {
+#ifdef GGML_XDNA_USE_SDK
+            ((xrt::run *) run->handle)->update_arg((unsigned) i, *((xrt::bo *) bo->handle));
+#else
             f_xrt.run_update_arg(run->handle, (unsigned) i, bo->handle);
+#endif
         } else {
+#ifdef GGML_XDNA_USE_SDK
+            ((xrt::run *) run->handle)->set_arg((unsigned) i, *((xrt::bo *) bo->handle));
+#else
             f_xrt.run_set_arg(run->handle, (unsigned) i, bo->handle);
+#endif
         }
     }
 
@@ -1294,7 +1517,11 @@ static int xdna_xrt_exec(xdna_run_rt * run) {
     // launch that keeps the looping core alive between submissions
     if (run->queued == 0 && run->budget > 1) {
         unsigned int iters = (unsigned int) (run->budget - run->used);
+#ifdef GGML_XDNA_USE_SDK
+        if (xdna_guarded("run autostart", [&]() { ((xrt::run *) run->handle)->start(xrt::autostart{ iters }); })) {
+#else
         if (xdna_guarded("run autostart", [&]() { f_xrt.run_start_auto(run->handle, iters); })) {
+#endif
             run->queued = 1;
             ++run->used;
             return 0;
@@ -1311,7 +1538,11 @@ static int xdna_xrt_exec(xdna_run_rt * run) {
     // one-shot enqueue on the same handle, the parameters already moved
     int started = -1;
     const auto t_rs = std::chrono::steady_clock::now();
+#ifdef GGML_XDNA_USE_SDK
+    xdna_guarded("run start", [&]() { ((xrt::run *) run->handle)->start(); started = 0; });
+#else
     xdna_guarded("run start", [&]() { f_xrt.run_start(run->handle); started = 0; });
+#endif
     xdna_trace("exec %p: run_start %lld ms -> %d", (void *) run,
                (long long) std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now() - t_rs).count(), started);
@@ -1365,7 +1596,11 @@ static int xdna_xrt_wait(xdna_run_rt * run, int timeout_ms) {
     const std::chrono::milliseconds dur(0);
     const auto t_retire = std::chrono::steady_clock::now();
     for (int round = 0; round < XDNA_READ_ROUNDS; ++round) {
+#ifdef GGML_XDNA_USE_SDK
+        xdna_guarded("run retire", [&]() { state = ((xrt::run *) run->handle)->wait(dur); });
+#else
         xdna_guarded("run retire", [&]() { state = f_xrt.run_wait_for(run->handle, dur); });
+#endif
         if (state == ERT_CMD_STATE_COMPLETED) {
             break;
         }
@@ -1383,11 +1618,19 @@ static void xdna_xrt_free_bo(xdna_bo_rt * bo);
 
 static void xdna_xrt_free_run(xdna_run_rt * run) {
     if (run->handle) {
+#ifdef GGML_XDNA_USE_SDK
+        delete (xrt::run *) run->handle;
+#else
         f_xrt.del_run(run->handle);
+#endif
         run->handle = NULL;
     }
     if (run->aux) {
+#ifdef GGML_XDNA_USE_SDK
+        delete (xrt::kernel *) run->aux;
+#else
         f_xrt.del_kernel(run->aux);
+#endif
         run->aux = NULL;
     }
     if (XDNA_ARG_INSTR < (int) run->args.size() && run->args[XDNA_ARG_INSTR]) {
@@ -1397,7 +1640,11 @@ static void xdna_xrt_free_run(xdna_run_rt * run) {
 
 static void xdna_xrt_free_bo(xdna_bo_rt * bo) {
     if (bo->handle) {
+#ifdef GGML_XDNA_USE_SDK
+        delete (xrt::bo *) bo->handle;
+#else
         f_xrt.del_bo(bo->handle);
+#endif
         bo->handle = NULL;
     }
 }
@@ -1409,12 +1656,23 @@ static void xdna_xrt_release(void) {
     if (!g_xrt_ctx_done) {
         return;
     }
+    // the xclbin and uuid handles are deliberately not released here: the xclbin
+    // has no exported destructor (XDNA1_NOTES section 6), and the runtime keeps
+    // the registered xclbin for the life of the process in both build paths
     if (g_xrt_ctx.hw_context) {
+#ifdef GGML_XDNA_USE_SDK
+        delete (xrt::hw_context *) g_xrt_ctx.hw_context;
+#else
         f_xrt.del_hw_context(g_xrt_ctx.hw_context);
+#endif
         g_xrt_ctx.hw_context = NULL;
     }
     if (g_xrt_ctx.device) {
+#ifdef GGML_XDNA_USE_SDK
+        delete (xrt::device *) g_xrt_ctx.device;
+#else
         f_xrt.del_device(g_xrt_ctx.device);
+#endif
         g_xrt_ctx.device = NULL;
     }
 }
@@ -2143,7 +2401,11 @@ static void xdna_xrt_h2d_sync(const xdna_bo_rt * bo, size_t off, size_t size) {
     if (!bo->handle) {
         return;
     }
+#ifdef GGML_XDNA_USE_SDK
+    xdna_guarded("bo h2d", [&]() { ((xrt::bo *) bo->handle)->sync(XCL_BO_SYNC_BO_TO_DEVICE, size, off); });
+#else
     xdna_guarded("bo h2d", [&]() { f_xrt.bo_sync(bo->handle, 0, (unsigned long long) size, (unsigned long long) off); });
+#endif
 }
 #endif
 

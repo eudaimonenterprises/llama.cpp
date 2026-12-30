@@ -57,6 +57,61 @@ if (WIN32)
     target_link_libraries(ggml-xdnawin PRIVATE setupapi winmm)
 endif()
 
+# XRT SDK build path (opt-in, MSVC only): compile-time header/type checking
+# against an extracted XRT Windows SDK. Explicit roots only, in precedence
+# order GGML_XDNAWIN_SDK_DIR -> XRT_DEV_DIR -> XRT_ROOT; there is deliberately
+# no system-wide find_package, so an unrelated or version-mismatched XRT
+# elsewhere on disk never hijacks a default build. Discovery anchors on the
+# vendor xrt-config.cmake, which defines the XRT::xrt_coreutil imported target,
+# and links that import lib. Its symbols are MSVC-mangled C++ members, so SDK
+# mode requires an MSVC C++ ABI build. The runtime still binds the
+# driver-installed System32\xrt_coreutil.dll. XILINX_XRT is never set: the
+# driver's XRT looks for its device shim there and fails to find the NPU. With
+# no SDK found the backend stays on the dlopen runtime binding.
+set(GGML_XDNA_USE_SDK OFF)
+if (MSVC AND (GGML_XDNAWIN_SDK_DIR OR DEFINED ENV{XRT_DEV_DIR} OR DEFINED ENV{XRT_ROOT}))
+    set(_xdna_sdk_roots "")
+    if (GGML_XDNAWIN_SDK_DIR)
+        list(APPEND _xdna_sdk_roots "${GGML_XDNAWIN_SDK_DIR}")
+    endif()
+    foreach(_xdna_env IN ITEMS XRT_DEV_DIR XRT_ROOT)
+        if (DEFINED ENV{_xdna_env})
+            list(APPEND _xdna_sdk_roots "$ENV{_xdna_env}")
+        endif()
+    endforeach()
+    foreach(_xdna_root IN LISTS _xdna_sdk_roots)
+        if (NOT IS_DIRECTORY "${_xdna_root}")
+            continue()
+        endif()
+        file(GLOB_RECURSE _xdna_xrt_config "${_xdna_root}/xrt-config.cmake")
+        if (NOT _xdna_xrt_config)
+            continue()
+        endif()
+        list(GET _xdna_xrt_config 0 _xdna_xrt_config)
+        get_filename_component(_xdna_xrt_config_dir "${_xdna_xrt_config}" DIRECTORY)
+        find_package(XRT CONFIG PATHS "${_xdna_xrt_config_dir}" NO_DEFAULT_PATH)
+        if (XRT_FOUND AND TARGET XRT::xrt_coreutil)
+            set(GGML_XDNA_USE_SDK ON)
+            message(STATUS "  XDNAWIN runtime: SDK build path (XRT ${XRT_VERSION}) at ${_xdna_root}")
+            break()
+        endif()
+    endforeach()
+endif()
+
+if (GGML_XDNA_USE_SDK)
+    target_compile_definitions(ggml-xdnawin PRIVATE GGML_XDNA_USE_SDK)
+    # MSVC keeps __cplusplus at 199711L unless this is set; the SDK headers pick
+    # std::any over boost::any only when __cplusplus >= 201703L, so without it the
+    # build demands a Boost that the SDK does not ship
+    target_compile_options(ggml-xdnawin PRIVATE /Zc:__cplusplus)
+    target_include_directories(ggml-xdnawin PRIVATE ${XRT_INCLUDE_DIRS})
+    target_link_libraries(ggml-xdnawin PRIVATE XRT::xrt_coreutil)
+elseif (GGML_XDNAWIN_SDK_DIR AND NOT MSVC)
+    message(WARNING "  XDNAWIN: GGML_XDNAWIN_SDK_DIR is set, but the SDK build path requires an MSVC C++ ABI build; using the dlopen runtime binding")
+else()
+    message(STATUS "  XDNAWIN runtime: no XRT SDK found, using the dlopen runtime binding")
+endif()
+
 if (GGML_XDNAWIN_RUNTIME STREQUAL "auto")
     target_compile_definitions(ggml-xdnawin PRIVATE GGML_XDNA_HAVE_SDK_XRT GGML_XDNA_HAVE_SDK_XAI)
     message(STATUS "  XDNAWIN runtime: auto, the OS driver query picks XDNA1 or XDNA2")

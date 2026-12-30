@@ -7,11 +7,12 @@
 //   GGML_XDNA_HAVE_SDK_XAI  XDNA2 engine: the libxaie / aie-rt C runtime
 //                           (xaiengine.h, Strix / npu2 and later).
 //
-// Both contracts are embedded here, so this tree builds with no vendor include
-// path and no SDK on the link line. ggml-xdnawin.cpp resolves the functions by name
-// out of the shared library the driver ships, at launch. Define
-// GGML_XDNA_VENDOR_HEADERS to take the types below from the vendor headers
-// instead (that needs an include path and is off by default).
+// Both contracts are embedded here, so the default (dlopen) build needs no
+// vendor include path and no SDK on the link line: ggml-xdnawin.cpp resolves
+// the entry points by name out of the shared library the driver ships, at
+// launch. Define GGML_XDNA_USE_SDK (set by CMake when an extracted XRT Windows
+// SDK is found) to take the types below from the vendor headers and link
+// xrt_coreutil instead; that needs the SDK include path and an MSVC ABI.
 //
 // Handles cross the facade as void *; the backend never inspects them.
 //
@@ -32,12 +33,13 @@
 
 #ifdef GGML_XDNA_HAVE_SDK_XRT
 
-#ifdef GGML_XDNA_VENDOR_HEADERS
+#ifdef GGML_XDNA_USE_SDK
 
 #include <xrt/xrt_device.h>
 #include <xrt/xrt_bo.h>
 #include <xrt/xrt_kernel.h>
 #include <xrt/xrt_uuid.h>
+#include <xrt/xrt_hw_context.h>
 #include <xrt/detail/ert.h>
 
 #else
@@ -73,8 +75,10 @@ enum xdna_ert_cmd_state {
     ERT_CMD_STATE_NORESPONSE = 9,
 };
 
-// the C++ surface the SDK exposes. Declared for reference only: the launch path
-// binds the extern "C" entry points below, which carry no C++ ABI dependency.
+// the C++ surface the SDK exposes, forward-declared for reference. the dlopen
+// launch path binds the MSVC-mangled member symbols out of the driver DLL (the
+// flat C API stubs xclbin loading on Windows XDNA1, XDNA1_NOTES section 1);
+// the SDK build path uses these classes directly.
 #ifdef __cplusplus
 namespace xrt {
 class device;
@@ -84,66 +88,6 @@ class run;
 class bo;
 class uuid;
 } // xrt
-#endif
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-xrtDeviceHandle
-xrtDeviceOpen(unsigned int index);
-
-int
-xrtDeviceClose(xrtDeviceHandle dhdl);
-
-int
-xrtDeviceLoadXclbinFile(xrtDeviceHandle dhdl, const char * xclbin_fnm);
-
-int
-xrtDeviceGetXclbinUUID(xrtDeviceHandle dhdl, xuid_t out);
-
-xrtBufferHandle
-xrtBOAlloc(xrtDeviceHandle dhdl, size_t size, xrtBufferFlags flags, xrtMemoryGroup grp);
-
-void *
-xrtBOMap(xrtBufferHandle bhdl);
-
-int
-xrtBOWrite(xrtBufferHandle bhdl, const void * src, size_t size, size_t seek);
-
-int
-xrtBORead(xrtBufferHandle bhdl, void * dst, size_t size, size_t skip);
-
-int
-xrtBOFree(xrtBufferHandle bhdl);
-
-xrtKernelHandle
-xrtPLKernelOpen(xrtDeviceHandle dhdl, const xuid_t xclbinId, const char * name);
-
-int
-xrtKernelClose(xrtKernelHandle kernelHandle);
-
-xrtRunHandle
-xrtRunOpen(xrtKernelHandle kernelHandle);
-
-// the SDK form is variadic; only BO arguments are passed here
-int
-xrtRunSetArg(xrtRunHandle rhdl, int index, xrtBufferHandle bhdl);
-
-int
-xrtRunStart(xrtRunHandle rhdl);
-
-enum xdna_ert_cmd_state
-xrtRunWaitFor(xrtRunHandle rhdl, unsigned int timeout_ms);
-
-enum xdna_ert_cmd_state
-xrtRunState(xrtRunHandle rhdl);
-
-int
-xrtRunClose(xrtRunHandle rhdl);
-
-#ifdef __cplusplus
-}
 #endif
 
 #endif // vendor headers

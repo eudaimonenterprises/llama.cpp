@@ -252,6 +252,7 @@ option(GGML_OPENMP_FETCH                    "ggml: fetch LLVM OpenMP"           
 option(GGML_RPC                             "ggml: use RPC"                                   OFF)
 option(GGML_XDNAWIN                         "ggml: use the XDNAWIN NPU"                       OFF)
 set(GGML_XDNAWIN_RUNTIME "auto" CACHE STRING "ggml: XDNAWIN runtime (auto, xrt, xai or host)")
+set(GGML_XDNAWIN_SDK_DIR "" CACHE STRING "ggml: XDNAWIN: path to an extracted XRT Windows SDK; enables the compile-checked SDK build path when found (MSVC only)")
 option(GGML_SYCL                            "ggml: use SYCL"                                  OFF)
 option(GGML_SYCL_F16                        "ggml: use 16 bit floats for sycl calculations"   OFF)
 option(GGML_SYCL_SUPPORT_XMX                "ggml: build the XMX (DPAS) code paths in the SYCL backend" ON)

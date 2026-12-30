@@ -3699,3 +3699,72 @@ Verdict: the XDNA backend supports concurrent multi-model inference. Two separat
 llama-server instances can both offload to the NPU at the same time, and the driver
 correctly arbitrates between them without data corruption or context conflicts.
 
+## SDK build path: compile-checked XRT binding (GGML_XDNA_USE_SDK, 2026-12-29)
+
+The default build binds the XRT runtime by dlopen of xrt_coreutil.dll and
+resolves the mangled C++ member symbols by hand (the xdna_xrt_api table in
+ggml-xdnawin.cpp). This is the driver-only path every user gets: with no SDK
+present the backend registers no device and the build still links.
+
+An opt-in path compiles against the vendor headers and links xrt_coreutil.lib
+instead, so the XRT calls are type-checked at build time and the runtime link is
+resolved by the linker rather than by name lookup. It is enabled by the CMake
+cache string GGML_XDNAWIN_SDK_DIR, which names an extracted XRT Windows SDK root.
+Discovery is explicit only, in this precedence:
+
+    GGML_XDNAWIN_SDK_DIR  ->  $ENV{XRT_DEV_DIR}  ->  $ENV{XRT_ROOT}  ->  dlopen
+
+There is deliberately no system-wide find_package: a mismatched XRT installed
+elsewhere must never hijack a default build. XILINX_XRT is never set. Each
+candidate root is anchored by locating share/cmake/XRT/xrt-config.cmake (found
+with a recursive glob, so the nested xrt_sdk/xrt layout of the official zip is
+matched); that config defines the XRT::xrt_coreutil imported target, which the
+backend then links. If no root resolves, the build falls back to dlopen with a
+status message. The path is guarded by if(MSVC): xrt_coreutil.lib carries
+MSVC-mangled C++ symbols and cannot be linked by a non-MSVC toolchain.
+
+What the two paths share: xdna_guarded/SEH, the GEMM, sidecar, and folding
+logic, and every buffer/run layout are identical. Only the XRT call sites are
+branched on #ifdef GGML_XDNA_USE_SDK across the XRT facade (context, bo,
+kernel/run, bind, h2d/d2h, exec, wait, rearm, free, release, h2d_sync).
+
+Notes that differ between the paths:
+- access mode. The dlopen path passes the raw XDNA_XRT_ACCESS_MODE (17). The
+  SDK enum xrt::access_mode only declares exclusive(0) and shared(1), so SDK
+  mode casts the same value: static_cast<xrt::access_mode>(17). This is the one
+  place SDK mode cannot be enum-clean; 17 fits the uint8_t underlying type and
+  matches the dlopen value. Section 1 still applies: modes 18/19 fault.
+- autostart. xrt::autostart is an aggregate with one member (iterations). The
+  repo is C++17, so the launch uses positional brace init xrt::autostart{iters};
+  designated init is C++20-only.
+- lifetimes. The dlopen path never frees the xclbin handle (no exported
+  destructor); SDK mode likewise does not delete the xrt::xclbin, and the
+  registered uuid is kept for the process life. release() frees hw_context and
+  device in both paths.
+- load-time dependency. dlopen mode has no link-time dependency on the runtime;
+  an absent xrt_coreutil.dll means the backend registers no device (graceful).
+  SDK mode links xrt_coreutil.lib, so the binary carries a load-time dependency
+  on xrt_coreutil.dll, resolved at run time to the driver's System32 copy. Same
+  runtime target either way; only the build-time checking differs. Without the
+  driver an SDK-mode binary fails to load rather than degrading.
+
+Verified SDK: xrt_sdk 2.21.0 (xrt-config.cmake XRT_VERSION 2.21.0), matching the
+installed driver stack - XRT 2.21.0, NPU driver 32.0.20102.4480, firmware
+1.5.5.391, runtime DLL FileVersion 32.00.20102.4481. The SDK ships its CMake
+config, so no manual glob fallback was added (config-anchor only).
+
+## Known open items
+
+- AIE2 clock: the effective AIE2 clock rate is not documented for this platform;
+  device-side throughput is reported as measured, not derived from a clock.
+- ShimDMA bandwidth: the shim DMA bandwidth is not characterized separately from
+  the kernel; measured device time bundles feed, compute, and readback.
+- Feed-vs-output overhead split: the wall-clock split between the input feed DMA
+  and the output readback DMA has not been isolated; the single packed feed plus
+  single output topology (section 4) makes the split hard to attribute without
+  extra artifacts.
+- xdna_run_universal_id scatter: the MoE expert-routing dispatch walks a gather,
+  band quantization, and a result scatter over routed pairs; the scatter's cost
+  and correctness on the device path are not yet profiled against the dense
+  ingest path.
+
